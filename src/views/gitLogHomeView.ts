@@ -17,11 +17,16 @@ export class GitLogEntryViewProvider implements vscode.WebviewViewProvider {
 
     // 面板被关掉后再点图标，视图会重新变为可见，此时再次拉起面板
     view.onDidChangeVisibility(() => {
-      if (view.visible) void vscode.commands.executeCommand('gitJetLog.open');
+      if (view.visible) openPanel();
     });
 
-    void vscode.commands.executeCommand('gitJetLog.open');
+    // 排到下一个事件循环，等视图本身完成初始化后再打开面板，避免命令被丢弃
+    setTimeout(openPanel, 0);
   }
+}
+
+function openPanel(): void {
+  void vscode.commands.executeCommand('gitJetLog.open');
 }
 
 /** 侧边栏只保留一句状态说明，真正的界面在编辑器区面板里 */
