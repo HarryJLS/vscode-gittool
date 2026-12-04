@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.1]
+
+### 优化
+
+- 文件树图标美化：文件按扩展名显示彩色图标，代码、配置、文档、图片、脚本、压缩包各有独立形状（参考 Seti / Material 配色）
+- 文件夹图标按目录职责着色：config 蓝灰、test 绿、docs 蓝、scripts 青、assets 紫、node_modules 灰、.github 橙
+- 文件夹展开 / 折叠使用两套图标，展开时显示 IDEA 风格的开盖文件夹
+- 支持 Dockerfile、Makefile、go.mod、.gitignore、LICENSE、README 等常见特殊文件的识别
+
 ## [0.4.0]
 
 ### 新增

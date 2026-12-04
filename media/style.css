@@ -434,7 +434,7 @@ body.resizing * {
 .ft-file {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   padding: 4px 8px 4px 2px;
   cursor: pointer;
   white-space: nowrap;
@@ -476,16 +476,25 @@ body.resizing * {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 14px;
-  height: 14px;
+  width: 16px;
+  height: 16px;
 }
 
 .ft-icon svg {
   display: block;
 }
 
-.ft-file .ft-icon {
-  color: var(--dim);
+/* 目录展开 / 折叠切换两套图标：折起时用经典文件夹，展开时用开盖文件夹 */
+.ft-icon .ico-open {
+  display: none;
+}
+
+.ft-dir[open] > summary .ico-open {
+  display: inline-flex;
+}
+
+.ft-dir[open] > summary .ico-closed {
+  display: none;
 }
 
 .ft-root > summary .fname {

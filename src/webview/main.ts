@@ -8,6 +8,7 @@ import type {
   LogRow,
   ToWebview,
 } from '../types';
+import { fileIcon, folderIconPair } from './icons';
 
 declare function acquireVsCodeApi(): {
   postMessage(message: unknown): void;
@@ -478,10 +479,11 @@ function renderFiles(msg: Extract<ToWebview, { type: 'files' }>): void {
   }
 
   // 仿 JetBrains：顶层是仓库根节点，下面逐级缩进并带引导线
+  const rootIcons = folderIconPair(repoName || '仓库');
   fileTreeEl.innerHTML = `<details class="ft-dir ft-root" open>
     <summary class="ft-row">
       <span class="twist"></span>
-      <span class="ft-icon">${ICON_FOLDER}</span>
+      <span class="ft-icon"><span class="ico-closed">${rootIcons.closed}</span><span class="ico-open">${rootIcons.open}</span></span>
       <span class="fname">${esc(repoName || '仓库')}</span>
       <span class="muted">${msg.fileCount} 个文件</span>
     </summary>
@@ -495,10 +497,12 @@ function renderFiles(msg: Extract<ToWebview, { type: 'files' }>): void {
  */
 function renderNode(node: FileNode): string {
   if (node.type === 'dir') {
+    // 展开 / 折叠两套文件夹图标，由 CSS 根据 details[open] 切换
+    const icons = folderIconPair(node.name);
     return `<details class="ft-dir" open>
       <summary class="ft-row">
         <span class="twist"></span>
-        <span class="ft-icon">${ICON_FOLDER}</span>
+        <span class="ft-icon"><span class="ico-closed">${icons.closed}</span><span class="ico-open">${icons.open}</span></span>
         <span class="fname">${esc(node.name)}</span>
         <span class="muted">${countFiles(node)} 个文件</span>
       </summary>
@@ -509,16 +513,10 @@ function renderNode(node: FileNode): string {
   // 整行带上状态类，文件名按变更类型着色：修改蓝、新增绿、删除红
   return `<div class="ft-file s-${node.status ?? ''}" data-path="${escAttr(node.path)}" data-old="${escAttr(node.oldPath ?? '')}" title="${escAttr(node.path)}">
     <span class="status">${node.status ?? '·'}</span>
-    <span class="ft-icon">${ICON_FILE}</span>
+    <span class="ft-icon">${fileIcon(node.name)}</span>
     <span class="fname">${esc(node.name)}</span>
   </div>`;
 }
-
-/** 文件夹图标：IDEA 风格黄色实心 */
-const ICON_FOLDER = `<svg viewBox="0 0 16 16" width="14" height="14" fill="#c09553"><path d="M1.5 3.5a1 1 0 0 1 1-1h3.2l1.4 1.5h6.4a1 1 0 0 1 1 1v7.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/></svg>`;
-
-/** 文件图标：灰色轮廓，颜色跟随所在行的变更类型 */
-const ICON_FILE = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M4 1.5h5l3 3v10H4z"/><path d="M9 1.5v3h3"/></svg>`;
 
 function countFiles(node: FileNode): number {
   if (node.type === 'file') return 1;
