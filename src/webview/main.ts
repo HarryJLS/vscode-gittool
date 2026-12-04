@@ -50,6 +50,8 @@ const statusEl = must<HTMLSpanElement>('status');
 // ---------- 状态 ----------
 let branches: BranchRef[] = [];
 let currentRef = '';
+/** 仓库名，用作右侧文件树的根节点标题 */
+let repoName = '';
 let rows: LogRow[] = [];
 let selectedHash = '';
 let selectedRow: LogRow | null = null;
@@ -83,6 +85,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
     case 'init':
       branches = msg.branches;
       currentRef = msg.currentRef;
+      repoName = msg.repoName;
       logTitleEl.textContent = msg.currentRef;
       renderBranches();
       break;
@@ -441,24 +444,49 @@ function renderFiles(msg: Extract<ToWebview, { type: 'files' }>): void {
     fileTreeEl.innerHTML = `<div class="empty">该提交没有文件变更</div>`;
     return;
   }
-  fileTreeEl.innerHTML = msg.files.map((n) => renderNode(n, 0)).join('');
+
+  // 仿 JetBrains：顶层是仓库根节点，下面逐级缩进并带引导线
+  fileTreeEl.innerHTML = `<details class="ft-dir ft-root" open>
+    <summary class="ft-row">
+      <span class="twist"></span>
+      <span class="ft-icon">${ICON_FOLDER}</span>
+      <span class="fname">${esc(repoName || '仓库')}</span>
+      <span class="muted">${msg.fileCount} 个文件</span>
+    </summary>
+    <div class="ft-children">${msg.files.map((n) => renderNode(n)).join('')}</div>
+  </details>`;
 }
 
-function renderNode(node: FileNode, depth: number): string {
-  const indent = 8 + depth * 14;
-
+/**
+ * 递归渲染一个节点。
+ * 缩进由 .ft-children 的 margin + border-left 提供，形成 IDEA 那样的层级引导线。
+ */
+function renderNode(node: FileNode): string {
   if (node.type === 'dir') {
     return `<details class="ft-dir" open>
-      <summary style="padding-left:${indent}px"><span class="fname">${esc(node.name)}</span><span class="muted">${countFiles(node)} 个文件</span></summary>
-      ${(node.children ?? []).map((c) => renderNode(c, depth + 1)).join('')}
+      <summary class="ft-row">
+        <span class="twist"></span>
+        <span class="ft-icon">${ICON_FOLDER}</span>
+        <span class="fname">${esc(node.name)}</span>
+        <span class="muted">${countFiles(node)} 个文件</span>
+      </summary>
+      <div class="ft-children">${(node.children ?? []).map(renderNode).join('')}</div>
     </details>`;
   }
 
   // 整行带上状态类，文件名按变更类型着色：修改蓝、新增绿、删除红
-  return `<div class="ft-file s-${node.status ?? ''}" style="padding-left:${indent}px" data-path="${escAttr(node.path)}" data-old="${escAttr(node.oldPath ?? '')}" title="${escAttr(node.path)}">
-    <span class="status">${node.status ?? '·'}</span><span class="fname">${esc(node.name)}</span>
+  return `<div class="ft-file s-${node.status ?? ''}" data-path="${escAttr(node.path)}" data-old="${escAttr(node.oldPath ?? '')}" title="${escAttr(node.path)}">
+    <span class="status">${node.status ?? '·'}</span>
+    <span class="ft-icon">${ICON_FILE}</span>
+    <span class="fname">${esc(node.name)}</span>
   </div>`;
 }
+
+/** 文件夹图标：IDEA 风格黄色实心 */
+const ICON_FOLDER = `<svg viewBox="0 0 16 16" width="14" height="14" fill="#c09553"><path d="M1.5 3.5a1 1 0 0 1 1-1h3.2l1.4 1.5h6.4a1 1 0 0 1 1 1v7.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/></svg>`;
+
+/** 文件图标：灰色轮廓，颜色跟随所在行的变更类型 */
+const ICON_FILE = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M4 1.5h5l3 3v10H4z"/><path d="M9 1.5v3h3"/></svg>`;
 
 function countFiles(node: FileNode): number {
   if (node.type === 'file') return 1;

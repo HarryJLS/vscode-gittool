@@ -415,50 +415,75 @@ body.resizing * {
   color: #f7edd8;
 }
 
-/* ===== 右侧文件树 ===== */
+/* ===== 右侧文件树（仿 JetBrains：层级引导线 + 文件夹图标） ===== */
+
+/* 每一级子节点缩进并画一条竖线，形成可读的层级索引 */
+.ft-children {
+  margin-left: 12px;
+  padding-left: 9px;
+  border-left: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.ft-row,
+.ft-file {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px 4px 2px;
+  cursor: pointer;
+  white-space: nowrap;
+  border-radius: 3px;
+}
+
+.ft-row:hover,
+.ft-file:hover {
+  background: var(--hover);
+}
 
 .ft-dir > summary {
   list-style: none;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding-top: 3px;
-  padding-bottom: 3px;
-  padding-right: 8px;
-  white-space: nowrap;
 }
 
 .ft-dir > summary::-webkit-details-marker {
   display: none;
 }
 
-.ft-dir > summary::before {
-  content: '▸';
-  color: var(--dim);
-  font-size: 9px;
-  width: 10px;
+/* 折叠三角：目录行用它，文件行用状态字母占同样宽度，保证图标纵向对齐 */
+.twist {
   flex: 0 0 auto;
+  width: 12px;
+  text-align: center;
+  font-size: 9px;
+  color: var(--dim);
 }
 
-.ft-dir[open] > summary::before {
+.twist::before {
+  content: '▸';
+}
+
+.ft-dir[open] > summary .twist::before {
   content: '▾';
 }
 
-.ft-dir > summary:hover,
-.ft-file:hover {
-  background: var(--hover);
+.ft-icon {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
 }
 
-.ft-file {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding-top: 3px;
-  padding-bottom: 3px;
-  padding-right: 8px;
-  cursor: pointer;
-  white-space: nowrap;
+.ft-icon svg {
+  display: block;
+}
+
+.ft-file .ft-icon {
+  color: var(--dim);
+}
+
+.ft-root > summary .fname {
+  font-weight: 600;
 }
 
 .fname {
