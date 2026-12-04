@@ -1,0 +1,483 @@
+import type { BranchRef, FileNode, FromWebview, GraphInfo, LogRow, ToWebview } from '../types';
+
+declare function acquireVsCodeApi(): {
+  postMessage(message: unknown): void;
+  getState(): unknown;
+  setState(state: unknown): void;
+};
+
+const vscode = acquireVsCodeApi();
+
+/** 与扩展端 GRAPH_COLOR_COUNT 保持一致 */
+const PALETTE = [
+  '#4f9cf0',
+  '#4cbb6c',
+  '#d9a03c',
+  '#b07cf0',
+  '#ef6a7a',
+  '#42c8d6',
+  '#c8cf52',
+  '#ec8f5a',
+];
+
+/** 行高必须与 CSS 的 --row-h 一致 */
+const ROW_H = 26;
+const LANE_W = 14;
+/** 最多渲染的 lane 数，超出部分折叠到最后一列，防止深历史把内容区挤没 */
+const MAX_LANES = 10;
+/** 可视区上下各多渲染的行数，减少快速滚动时的白屏 */
+const BUFFER = 8;
+
+// ---------- DOM 引用 ----------
+const logViewport = must<HTMLDivElement>('log-viewport');
+const logRowsEl = must<HTMLDivElement>('log-rows');
+const logSpacer = must<HTMLDivElement>('log-spacer');
+const branchTreeEl = must<HTMLDivElement>('branch-tree');
+const fileTreeEl = must<HTMLDivElement>('file-tree');
+const commitSummaryEl = must<HTMLSpanElement>('commit-summary');
+const logTitleEl = must<HTMLSpanElement>('log-title');
+const statusEl = must<HTMLSpanElement>('status');
+
+// ---------- 状态 ----------
+let branches: BranchRef[] = [];
+let currentRef = '';
+let rows: LogRow[] = [];
+let selectedHash = '';
+let selectedRow: LogRow | null = null;
+let hasMore = false;
+let loadingMore = false;
+/** 行内容版本号：切换分支或选中态变化时递增，强制虚拟列表刷新缓存 */
+let rowVersion = 0;
+
+/** 虚拟列表复用的 DOM 池 */
+const rowEls: HTMLDivElement[] = [];
+
+// ---------- 启动 ----------
+setupSplitters();
+must<HTMLButtonElement>('refresh').addEventListener('click', () => post({ type: 'refresh' }));
+post({ type: 'ready' });
+
+// ========== 消息处理 ==========
+
+window.addEventListener('message', (ev: MessageEvent) => {
+  const msg = ev.data as ToWebview;
+
+  switch (msg.type) {
+    case 'init':
+      branches = msg.branches;
+      currentRef = msg.currentRef;
+      logTitleEl.textContent = msg.currentRef;
+      renderBranches();
+      break;
+
+    case 'commits': {
+      // 切换分支前发出的分页请求可能后到达，直接丢弃，否则会把旧分支数据拼进新列表
+      if (!msg.reset && msg.ref !== currentRef) break;
+
+      if (msg.reset) {
+        currentRef = msg.ref;
+        rows = msg.rows;
+        selectedHash = '';
+        selectedRow = null;
+        rowVersion++;
+        logViewport.scrollTop = 0;
+        fileTreeEl.innerHTML = '';
+        commitSummaryEl.textContent = '未选择提交';
+        logTitleEl.textContent = msg.ref;
+        renderBranches();
+      } else {
+        rows = rows.concat(msg.rows);
+      }
+
+      hasMore = msg.hasMore;
+      loadingMore = false;
+      layoutRows();
+      maybeLoadMore();
+      break;
+    }
+
+    case 'files':
+      renderFiles(msg);
+      break;
+
+    case 'loading':
+      setStatus(msg.on ? '加载中…' : '');
+      break;
+
+    case 'error':
+      setStatus(msg.message);
+      break;
+  }
+});
+
+// ========== 虚拟滚动 ==========
+
+let scrollTicking = false;
+
+logViewport.addEventListener(
+  'scroll',
+  () => {
+    if (scrollTicking) return;
+    scrollTicking = true;
+    requestAnimationFrame(() => {
+      scrollTicking = false;
+      layoutRows();
+      maybeLoadMore();
+    });
+  },
+  { passive: true },
+);
+
+// 窗口尺寸变化时只需要重算可见区间，不重建数据
+new ResizeObserver(() => layoutRows()).observe(logViewport);
+
+/**
+ * 只渲染可视区内的行。
+ * 这是低内存的核心：无论仓库有多少提交，DOM 节点数恒定在「一屏 + 缓冲区」。
+ */
+function layoutRows(): void {
+  const total = rows.length;
+  logSpacer.style.height = `${total * ROW_H}px`;
+
+  if (total === 0) {
+    for (const el of rowEls) el.style.display = 'none';
+    return;
+  }
+
+  const scrollTop = logViewport.scrollTop;
+  const height = logViewport.clientHeight || 400;
+  const start = Math.max(0, Math.floor(scrollTop / ROW_H) - BUFFER);
+  const end = Math.min(total, Math.ceil((scrollTop + height) / ROW_H) + BUFFER);
+  const count = Math.max(0, end - start);
+
+  // DOM 池按需增长，之后一直复用，滚动时不产生新节点
+  while (rowEls.length < count) {
+    const el = document.createElement('div');
+    el.className = 'row';
+    logRowsEl.appendChild(el);
+    rowEls.push(el);
+  }
+
+  for (let i = 0; i < rowEls.length; i++) {
+    const el = rowEls[i];
+    const idx = start + i;
+
+    if (idx >= end) {
+      el.style.display = 'none';
+      continue;
+    }
+
+    el.style.display = '';
+    el.style.transform = `translateY(${idx * ROW_H}px)`;
+
+    // 同一行内容未变则跳过重绘，滚动时大部分行都不需要动
+    const stamp = `${rowVersion}:${idx}`;
+    if (el.dataset.stamp === stamp) continue;
+    el.dataset.stamp = stamp;
+    el.dataset.index = String(idx);
+    fillRow(el, rows[idx]);
+  }
+}
+
+function fillRow(el: HTMLDivElement, row: LogRow): void {
+  el.classList.toggle('selected', row.hash === selectedHash);
+  el.innerHTML =
+    `<span class="graph">${graphSvg(row.graph)}</span>` +
+    `<span class="msg">${refChips(row.refs)}<span class="subject">${esc(row.subject)}</span></span>` +
+    `<span class="author">${esc(row.author)}</span>` +
+    `<span class="date">${fmtDate(row.date)}</span>`;
+}
+
+/** 把一行的 lane 数据渲染成 SVG 折线 + 节点圆点 */
+function graphSvg(graph: GraphInfo): string {
+  const used = Math.min(graph.laneCount, MAX_LANES);
+  const width = used * LANE_W + 4;
+  const mid = ROW_H / 2;
+  const cx = (lane: number): number => Math.min(lane, MAX_LANES - 1) * LANE_W + LANE_W / 2 + 2;
+
+  let paths = '';
+  for (const line of graph.lines) {
+    const x1 = cx(line.lane);
+    const x2 = cx(line.toLane);
+    const y1 = line.fromY === 0 ? 0 : mid;
+    const y2 = line.toY === 1 ? ROW_H : mid;
+    const color = PALETTE[line.color % PALETTE.length];
+
+    if (x1 === x2) {
+      paths += `<path d="M${x1},${y1}V${y2}" stroke="${color}"/>`;
+    } else {
+      // 两段控制点相同的三次贝塞尔，形成平滑的圆角拐弯
+      const my = (y1 + y2) / 2;
+      paths += `<path d="M${x1},${y1}C${x1},${my} ${x2},${my} ${x2},${y2}" stroke="${color}"/>`;
+    }
+  }
+
+  const node = `<circle cx="${cx(graph.nodeLane)}" cy="${mid}" r="3.5" fill="${PALETTE[graph.nodeColor % PALETTE.length]}"/>`;
+  return `<svg width="${width}" height="${ROW_H}" viewBox="0 0 ${width} ${ROW_H}">${paths}${node}</svg>`;
+}
+
+// ========== 左侧分支树 ==========
+
+function renderBranches(): void {
+  const locals = branches.filter((b) => !b.isRemote);
+  const remotes = branches.filter((b) => b.isRemote);
+  const current = branches.find((b) => b.isCurrent);
+
+  // 远程分支按 remote 名再分组，避免 origin / upstream 混在一起
+  const remoteGroups = new Map<string, BranchRef[]>();
+  for (const ref of remotes) {
+    const remoteName = ref.name.split('/')[0];
+    const list = remoteGroups.get(remoteName);
+    if (list) list.push(ref);
+    else remoteGroups.set(remoteName, [ref]);
+  }
+
+  let html = '';
+
+  if (current) {
+    html += `<details class="group" open><summary>HEAD (Current Branch)</summary>${branchRow(current)}</details>`;
+  }
+
+  if (locals.length > 0) {
+    html += `<details class="group" open><summary>Local</summary>${locals.map(branchRow).join('')}</details>`;
+  }
+
+  if (remoteGroups.size > 0) {
+    html += `<details class="group" open><summary>Remote</summary>`;
+    for (const [name, list] of remoteGroups) {
+      html += `<details class="group sub" open><summary>${esc(name)}</summary>${list.map(branchRow).join('')}</details>`;
+    }
+    html += `</details>`;
+  }
+
+  branchTreeEl.innerHTML = html;
+}
+
+function branchRow(ref: BranchRef): string {
+  const icon = ref.isCurrent ? '◉' : ref.isRemote ? '○' : '●';
+  const cls = ['branch-row', ref.isCurrent ? 'current' : '', ref.name === currentRef ? 'active' : '']
+    .filter(Boolean)
+    .join(' ');
+
+  const track =
+    ref.ahead || ref.behind
+      ? `<span class="track">${ref.ahead ? `↑${ref.ahead}` : ''}${ref.behind ? ` ↓${ref.behind}` : ''}</span>`
+      : '';
+
+  return `<div class="${cls}" data-ref="${escAttr(ref.name)}" title="${escAttr(ref.name)}">
+    <span class="bicon">${icon}</span><span class="bname">${esc(ref.name)}</span>${track}</div>`;
+}
+
+branchTreeEl.addEventListener('click', (ev) => {
+  const el = (ev.target as HTMLElement).closest('[data-ref]') as HTMLElement | null;
+  if (!el?.dataset.ref || el.dataset.ref === currentRef) return;
+
+  currentRef = el.dataset.ref;
+  rows = [];
+  rowVersion++;
+  // 清空分页状态，否则空列表会让 maybeLoadMore 误判为"已到底"并立即请求下一页
+  hasMore = false;
+  loadingMore = false;
+  selectedRow = null;
+  selectedHash = '';
+  fileTreeEl.innerHTML = '';
+  commitSummaryEl.textContent = '未选择提交';
+  logTitleEl.textContent = currentRef;
+  renderBranches();
+  layoutRows();
+  post({ type: 'setRef', ref: currentRef });
+});
+
+// ========== 中间提交列表交互 ==========
+
+logRowsEl.addEventListener('click', (ev) => {
+  const el = (ev.target as HTMLElement).closest('.row') as HTMLElement | null;
+  if (!el) return;
+
+  const idx = Number(el.dataset.index);
+  const row = rows[idx];
+  if (row) selectCommit(row);
+});
+
+function selectCommit(row: LogRow): void {
+  if (selectedRow?.hash === row.hash) return;
+
+  selectedRow = row;
+  selectedHash = row.hash;
+  rowVersion++;
+  layoutRows();
+
+  fileTreeEl.innerHTML = `<div class="empty">加载中…</div>`;
+  commitSummaryEl.textContent = `${row.shortHash} · 加载中…`;
+  post({ type: 'selectCommit', hash: row.hash, parents: row.parents });
+}
+
+function maybeLoadMore(): void {
+  if (!hasMore || loadingMore || !currentRef) return;
+
+  const bottom = rows.length * ROW_H;
+  const viewBottom = logViewport.scrollTop + logViewport.clientHeight;
+  // 距底部不足 15 行时预取下一页，滚动到底时数据已经就绪
+  if (viewBottom > bottom - ROW_H * 15) {
+    loadingMore = true;
+    post({ type: 'loadMore', ref: currentRef });
+  }
+}
+
+// ========== 右侧文件树 ==========
+
+function renderFiles(msg: Extract<ToWebview, { type: 'files' }>): void {
+  commitSummaryEl.textContent = `${msg.hash.slice(0, 7)} · ${msg.fileCount} 个文件变更`;
+
+  if (msg.fileCount === 0) {
+    fileTreeEl.innerHTML = `<div class="empty">该提交没有文件变更</div>`;
+    return;
+  }
+  fileTreeEl.innerHTML = msg.files.map((n) => renderNode(n, 0)).join('');
+}
+
+function renderNode(node: FileNode, depth: number): string {
+  const indent = 8 + depth * 14;
+
+  if (node.type === 'dir') {
+    return `<details class="ft-dir" open>
+      <summary style="padding-left:${indent}px"><span class="fname">${esc(node.name)}</span><span class="muted">${countFiles(node)}</span></summary>
+      ${(node.children ?? []).map((c) => renderNode(c, depth + 1)).join('')}
+    </details>`;
+  }
+
+  return `<div class="ft-file" style="padding-left:${indent}px" data-path="${escAttr(node.path)}" data-old="${escAttr(node.oldPath ?? '')}" title="${escAttr(node.path)}">
+    <span class="status s-${node.status}">${node.status ?? '·'}</span><span class="fname">${esc(node.name)}</span>
+  </div>`;
+}
+
+function countFiles(node: FileNode): number {
+  if (node.type === 'file') return 1;
+  return (node.children ?? []).reduce((sum, c) => sum + countFiles(c), 0);
+}
+
+fileTreeEl.addEventListener('click', (ev) => {
+  const el = (ev.target as HTMLElement).closest('.ft-file') as HTMLElement | null;
+  if (!el?.dataset.path || !selectedRow) return;
+
+  post({
+    type: 'openDiff',
+    hash: selectedRow.hash,
+    parent: selectedRow.parents[0] ?? '',
+    file: el.dataset.path,
+    oldPath: el.dataset.old || undefined,
+  });
+});
+
+// ========== 三栏宽度拖动 ==========
+
+function setupSplitters(): void {
+  const app = document.getElementById('app') as HTMLDivElement | null;
+  if (!app) return;
+
+  document.querySelectorAll<HTMLElement>('.splitter').forEach((splitter) => {
+    splitter.addEventListener('mousedown', (ev) => {
+      ev.preventDefault();
+
+      const gutter = splitter.dataset.gutter;
+      const startX = ev.clientX;
+      const cols = getComputedStyle(app).gridTemplateColumns.split(' ').map((v) => parseFloat(v));
+      const startSidebar = cols[0] || 240;
+      const startDetails = cols[4] || 340;
+
+      const onMove = (e: MouseEvent): void => {
+        const delta = e.clientX - startX;
+        if (gutter === 'left') {
+          const w = clamp(startSidebar + delta, 150, 520);
+          app.style.gridTemplateColumns = `${w}px 3px minmax(0, 1fr) 3px ${startDetails}px`;
+        } else {
+          const w = clamp(startDetails - delta, 220, 720);
+          app.style.gridTemplateColumns = `${startSidebar}px 3px minmax(0, 1fr) 3px ${w}px`;
+        }
+      };
+
+      const onUp = (): void => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        document.body.classList.remove('resizing');
+      };
+
+      document.body.classList.add('resizing');
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+  });
+}
+
+// ========== 工具函数 ==========
+
+function post(msg: FromWebview): void {
+  vscode.postMessage(msg);
+}
+
+function setStatus(text: string): void {
+  statusEl.textContent = text;
+  statusEl.classList.toggle('visible', text.length > 0);
+}
+
+function refChips(refs: string[]): string {
+  if (refs.length === 0) return '';
+
+  return refs
+    .map((ref) => {
+      let text = ref;
+      let cls = 'chip';
+      if (ref.startsWith('HEAD -> ')) {
+        text = 'HEAD';
+        cls += ' head';
+      } else if (ref.startsWith('tag: ')) {
+        text = ref.slice(5);
+        cls += ' tag';
+      } else if (ref.includes('/')) {
+        // 带前缀的通常是远程分支，例如 origin/master
+        cls += ' remote';
+      } else {
+        cls += ' branch';
+      }
+      return `<span class="${cls}">${esc(text)}</span>`;
+    })
+    .join('');
+}
+
+function fmtDate(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.min(hi, Math.max(lo, v));
+}
+
+function esc(s: string): string {
+  return s.replace(/[&<>"']/g, (ch) => {
+    switch (ch) {
+      case '&':
+        return '&amp;';
+      case '<':
+        return '&lt;';
+      case '>':
+        return '&gt;';
+      case '"':
+        return '&quot;';
+      default:
+        return '&#39;';
+    }
+  });
+}
+
+function escAttr(s: string): string {
+  return esc(s);
+}
+
+function must<T extends HTMLElement>(id: string): T {
+  const el = document.getElementById(id);
+  if (!el) throw new Error(`缺少 DOM 节点: #${id}`);
+  return el as T;
+}

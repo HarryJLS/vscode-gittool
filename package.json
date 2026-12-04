@@ -1,0 +1,103 @@
+{
+  "name": "git-jetlog",
+  "displayName": "Git JetLog",
+  "description": "复刻 JetBrains Git Log 的提交图谱查看器，低内存、低 CPU 占用",
+  "version": "0.2.0",
+  "publisher": "jianglusong",
+  "author": {
+    "name": "jianglusong"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/HarryJLS/vscode-gittool.git"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "SCM Providers",
+    "Other"
+  ],
+  "keywords": [
+    "git",
+    "log",
+    "graph",
+    "jetbrains",
+    "commit"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "commands": [
+      {
+        "command": "gitJetLog.open",
+        "title": "打开 Git Log 面板",
+        "category": "Git JetLog",
+        "icon": "$(git-commit)"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "gitJetLog",
+          "title": "Git JetLog",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "gitJetLog": [
+        {
+          "id": "gitJetLog.home",
+          "name": "Git Log",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "menus": {
+      "editor/title": [
+        {
+          "command": "gitJetLog.open",
+          "when": "workspaceFolderCount > 0",
+          "group": "navigation@10"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Git JetLog",
+      "properties": {
+        "gitJetLog.pageSize": {
+          "type": "number",
+          "default": 200,
+          "minimum": 50,
+          "maximum": 2000,
+          "description": "每次从 git 加载的提交条数。越大首次加载越慢、内存越高。"
+        },
+        "gitJetLog.autoRefresh": {
+          "type": "boolean",
+          "default": true,
+          "description": "仓库 refs 变化时自动刷新。仅在面板可见时生效，且带 600ms 防抖。"
+        },
+        "gitJetLog.openInBelowGroup": {
+          "type": "boolean",
+          "default": true,
+          "description": "打开面板时放入下方编辑器组，形成上下分屏，中间分隔条可拖动。关闭则作为普通全屏标签页打开。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "node esbuild.js",
+    "watch": "node esbuild.js --watch",
+    "typecheck": "tsc --noEmit",
+    "package": "node esbuild.js --production && vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.30",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.20.2",
+    "typescript": "^5.4.5"
+  }
+}

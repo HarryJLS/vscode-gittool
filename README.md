@@ -1,0 +1,104 @@
+# Git JetLog
+
+复刻 JetBrains IDE「Git Log」三栏视图的 VS Code 插件：左侧分支树、中间提交列表（带分支图谱）、右侧文件变更树，点击文件用 VS Code 原生 diff 打开对比。
+
+设计目标是**低内存、低 CPU**，不做 GitLens 那种全仓库索引和后台常驻分析。
+
+## 功能
+
+- 三栏布局：分支树 / 提交列表 + 图谱 / 文件变更树
+- 分支分组：HEAD、Local、Remote，显示 ahead/behind 计数
+- 提交图谱：自研 lane 布局算法，支持分叉与合并，颜色区分分支
+- 分页加载：滚动到底自动加载下一页，图谱连线跨页连续
+- 点击文件调用原生 diff 编辑器（`vscode.diff`），不自绘 diff
+- 仓库 refs 变化时防抖自动刷新
+
+## 低资源设计
+
+| 措施 | 效果 |
+|---|---|
+| Webview 单例 + `retainContextWhenHidden: false` | 面板切走后上下文直接销毁，内存随面板释放 |
+| 虚拟滚动 | 无论多少提交，DOM 节点恒定在「一屏 + 缓冲」（实测 273 行数据仅 37–45 个节点） |
+| 纯 `git` CLI 子进程，无 native 依赖 | 不使用 nodegit / libgit2，安装包小、无多平台编译 |
+| `--max-count` 分页 | 单次只产出固定条数，内存不随仓库规模增长 |
+| 命令串行队列 | 避免并发拉起大量 git 进程造成 CPU 峰值 |
+| `GIT_OPTIONAL_LOCKS=0` | 只读操作不抢仓库锁，不影响正常写操作 |
+| `.git` 元数据 watcher + 600ms 防抖 | 零轮询，空闲时 CPU 接近 0 |
+| 面板不可见时不刷新 | 切到后台完全停止工作 |
+| 原生 diff 编辑器 | 不自行渲染 diff，内存交给 IDE 统一管理 |
+
+## 使用
+
+1. 打开一个 Git 仓库
+2. 点击活动栏（左侧图标栏）的 **Git JetLog** 图标，再点击侧边栏里的「打开 Git Log 面板」
+3. 也可以从命令面板执行 `Git JetLog: 打开 Git Log 面板`
+4. 或点击编辑器标题栏右侧的 git 图标
+
+## 配置
+
+| 配置项 | 默认 | 说明 |
+|---|---|---|
+| `gitJetLog.pageSize` | 200 | 每次加载的提交条数，越大首次加载越慢 |
+| `gitJetLog.autoRefresh` | true | refs 变化时自动刷新（仅面板可见时生效） |
+| `gitJetLog.openInBelowGroup` | true | 打开时放入下方编辑器组，形成上下分屏；分隔条可拖动调整高度 |
+
+## 已知取舍
+
+- **面板切走再回来会重新加载**：这是 `retainContextWhenHidden: false` 的代价。换来的是切走后内存立即释放，符合低内存目标。
+- **合并提交只对比第一父**：与 JetBrains 行为一致，避免合并点文件列表翻倍。
+- **图谱算法假设父提交在子提交之后**：由 `git log --date-order` 保证。
+
+## 发布
+
+推送 `v*` 标签即可触发 GitHub Actions 构建并发布：
+
+```bash
+# 先把 package.json 的 version 改成 0.2.1，更新 CHANGELOG，提交后再打标签
+git tag v0.2.1
+git push origin v0.2.1
+```
+
+流水线会校验标签与 `package.json` 版本是否一致，然后构建 vsix 并上传到 GitHub Release，可直接从 Releases 页面下载安装。
+
+也可以在 Actions 页面手动触发 `Release VSIX`，用当前 `package.json` 的版本号重发或补发。
+
+## 开发
+
+```bash
+npm install
+npm run compile   # 构建扩展与 Webview
+npm run watch     # 开发模式
+npm run typecheck # 类型检查
+npm run package   # 生产构建 + 打包 vsix
+```
+
+在 VS Code 中按 `F5` 直接启动调试。
+
+## 目录结构
+
+```
+src/
+  extension.ts              入口：命令注册、仓库选择
+  types.ts                  扩展端与 Webview 共享的数据契约
+  git/
+    gitService.ts           git CLI 封装（IGitService 抽象，可替换为 Rust 实现）
+    logParser.ts            git log 输出解析
+    graphLayout.ts          提交图谱 lane 布局算法
+    branches.ts             分支列表（单次 for-each-ref，含 ahead/behind）
+    fileTree.ts             文件变更与目录树构建
+  panel/
+    gitLogPanel.ts          面板生命周期、消息路由、watcher
+    html.ts                 Webview HTML 骨架与 CSP
+  provider/
+    gitContentProvider.ts   提交快照的文件内容（供原生 diff 使用）
+  webview/
+    main.ts                 前端：虚拟滚动、图谱渲染、三栏交互
+media/
+  style.css                 主题自适应样式
+```
+
+## 关于 Rust
+
+`IGitService` 已把 git 读取抽象成接口。默认实现是 git CLI。如果将来遇到超大仓库（百万级 commit 且无 commit-graph）导致 `git log` 超过数百毫秒，可以新增一个基于 Rust + libgit2 的实现替换该接口，上层面板、图谱布局、Webview 均无需改动。
+
+当前不引入 Rust 的原因：瓶颈主要在 Webview 渲染（已用虚拟滚动解决）和刷新频率（已用 watcher 防抖解决），而不在 git 调用本身；native 模块反而会带来多平台预编译、安装包膨胀和 panic 拖垮扩展宿主的问题。

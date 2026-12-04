@@ -1,0 +1,458 @@
+/* Git JetLog 面板样式
+ * 颜色优先取自 VS Code 主题变量，保证与当前主题一致；
+ * 分支 chip 与 graph 使用固定色板，与 JetBrains 的观感对齐。
+ */
+
+:root {
+  --row-h: 26px;
+  --border: var(--vscode-panel-border, #2b2d30);
+  --bg: var(--vscode-editor-background, #1e1f22);
+  --fg: var(--vscode-editor-foreground, #bcbec4);
+  --dim: var(--vscode-descriptionForeground, #868a91);
+  --hover: var(--vscode-list-hoverBackground, #2a2d2e);
+  --sel: var(--vscode-list-activeSelectionBackground, #2e436e);
+  --sel-fg: var(--vscode-list-activeSelectionForeground, #ffffff);
+  --accent: var(--vscode-focusBorder, #3574f0);
+  --side-bg: var(--vscode-sideBar-background, transparent);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--vscode-font-family, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif);
+  font-size: 12px;
+  user-select: none;
+}
+
+body.resizing,
+body.resizing * {
+  cursor: col-resize !important;
+}
+
+#app {
+  display: grid;
+  grid-template-columns: 240px 3px minmax(0, 1fr) 3px 340px;
+  height: 100vh;
+  overflow: hidden;
+}
+
+.pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.sidebar,
+.details {
+  background: var(--side-bg);
+}
+
+.pane-head {
+  flex: 0 0 auto;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--dim);
+  border-bottom: 1px solid var(--border);
+  background: var(--side-bg);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.log-head {
+  justify-content: space-between;
+}
+
+.head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+
+.icon-btn {
+  background: transparent;
+  border: none;
+  color: var(--dim);
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 3px;
+}
+
+.icon-btn:hover {
+  color: var(--fg);
+  background: var(--hover);
+}
+
+.log-title {
+  color: var(--fg);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hint {
+  color: var(--dim);
+  font-weight: 400;
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hint.visible {
+  opacity: 1;
+}
+
+.scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  position: relative;
+}
+
+.scroll::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+.scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 5px;
+}
+
+.scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
+}
+
+/* ===== 左侧分支树 ===== */
+
+.group > summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 5px 8px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--vscode-descriptionForeground, #a5abb3);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.group > summary::-webkit-details-marker {
+  display: none;
+}
+
+.group > summary::before {
+  content: '▸';
+  font-size: 9px;
+}
+
+.group[open] > summary::before {
+  content: '▾';
+}
+
+.group > summary:hover {
+  background: var(--hover);
+}
+
+.group.sub > summary {
+  padding-left: 16px;
+}
+
+.branch-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px 3px 22px;
+  cursor: pointer;
+  white-space: nowrap;
+  color: var(--fg);
+}
+
+.branch-row:hover {
+  background: var(--hover);
+}
+
+.branch-row.current .bicon {
+  color: #e5c07b;
+}
+
+.branch-row.active {
+  background: var(--sel);
+  color: var(--sel-fg);
+}
+
+.bicon {
+  flex: 0 0 auto;
+  width: 12px;
+  text-align: center;
+  color: var(--dim);
+  font-size: 10px;
+}
+
+.bname {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.track {
+  margin-left: auto;
+  color: var(--dim);
+  font-size: 10px;
+}
+
+.branch-row.active .track {
+  color: var(--sel-fg);
+  opacity: 0.75;
+}
+
+/* ===== 中间提交列表（虚拟滚动） ===== */
+
+#log-viewport {
+  position: relative;
+}
+
+#log-spacer {
+  width: 1px;
+  pointer-events: none;
+}
+
+#log-rows {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+}
+
+.row {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: var(--row-h);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) 104px 104px;
+  align-items: center;
+  gap: 10px;
+  padding: 0 10px 0 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  will-change: transform;
+}
+
+.row:hover {
+  background: var(--hover);
+}
+
+.row.selected {
+  background: var(--sel);
+  color: var(--sel-fg);
+}
+
+.row.selected .author,
+.row.selected .date {
+  color: var(--sel-fg);
+  opacity: 0.8;
+}
+
+.row .graph {
+  display: flex;
+  align-items: center;
+  padding-right: 6px;
+}
+
+.row svg {
+  display: block;
+  overflow: visible;
+}
+
+.row svg path {
+  fill: none;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.row svg circle {
+  stroke: var(--bg);
+  stroke-width: 1.5;
+}
+
+.msg {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.subject {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.author {
+  color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.date {
+  color: var(--dim);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.chip {
+  flex: 0 0 auto;
+  font-size: 10px;
+  line-height: 16px;
+  padding: 0 6px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #cfd3d8;
+  background: rgba(255, 255, 255, 0.06);
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chip.head {
+  background: #3d6d3d;
+  border-color: #4f8f4f;
+  color: #dff5df;
+}
+
+.chip.branch {
+  background: #2f4f73;
+  border-color: #3f6a99;
+  color: #dce8f7;
+}
+
+.chip.remote {
+  background: #5a3f73;
+  border-color: #7a559a;
+  color: #eddcf7;
+}
+
+.chip.tag {
+  background: #6b5a2a;
+  border-color: #8f7a3a;
+  color: #f7edd8;
+}
+
+/* ===== 右侧文件树 ===== */
+
+.ft-dir > summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 3px;
+  padding-bottom: 3px;
+  padding-right: 8px;
+  white-space: nowrap;
+}
+
+.ft-dir > summary::-webkit-details-marker {
+  display: none;
+}
+
+.ft-dir > summary::before {
+  content: '▸';
+  color: var(--dim);
+  font-size: 9px;
+  width: 10px;
+  flex: 0 0 auto;
+}
+
+.ft-dir[open] > summary::before {
+  content: '▾';
+}
+
+.ft-dir > summary:hover,
+.ft-file:hover {
+  background: var(--hover);
+}
+
+.ft-file {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 3px;
+  padding-bottom: 3px;
+  padding-right: 8px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.fname {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.muted {
+  color: var(--dim);
+  font-size: 10px;
+}
+
+.status {
+  flex: 0 0 auto;
+  width: 14px;
+  text-align: center;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.s-A {
+  color: #4cbb6c;
+}
+
+.s-M {
+  color: #d9a03c;
+}
+
+.s-D {
+  color: #ef6a7a;
+}
+
+.s-R,
+.s-C {
+  color: #4f9cf0;
+}
+
+.empty {
+  padding: 16px;
+  color: var(--dim);
+  text-align: center;
+}
+
+/* ===== 分栏拖动条 ===== */
+
+.splitter {
+  cursor: col-resize;
+  background: var(--border);
+}
+
+.splitter:hover {
+  background: var(--accent);
+}
