@@ -1,6 +1,14 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
-import type { BranchRef, FromWebview, LogRow, ToWebview } from '../types';
+import type {
+  BranchAction,
+  BranchRef,
+  FileNode,
+  FromWebview,
+  GitCommand,
+  LogRow,
+  ToWebview,
+} from '../types';
 import { GraphLayout } from '../git/graphLayout';
 import { buildLogArgs, parseLog } from '../git/logParser';
 import { listBranches } from '../git/branches';
@@ -37,6 +45,10 @@ export class GitLogPanel {
   /** 请求序号：快速切换分支时丢弃过期结果，防止旧响应覆盖新分支 */
   private requestSeq = 0;
   private fileSeq = 0;
+  /** git 命令输出通道，pull/push 的详细结果写这里而不是打断用户 */
+  private readonly output = vscode.window.createOutputChannel('Git JetLog');
+  /** 当前提交的扁平文件列表与浏览位置，供 diff 标题栏的上一个/下一个文件跳转使用 */
+  private diffState: { hash: string; parents: string[]; files: FileNode[]; index: number } | null = null;
   private loadingMore = false;
   private refreshTimer: ReturnType<typeof setTimeout> | undefined;
   private disposed = false;
@@ -139,6 +151,98 @@ export class GitLogPanel {
       case 'refresh':
         await this.refresh();
         return;
+      case 'gitCommand':
+        await this.runGitCommand(msg.command);
+        return;
+      case 'branchAction':
+        await this.runBranchAction(msg.action, msg.branch);
+        return;
+    }
+  }
+
+  /** 左侧工具栏的 Git 命令；写操作先弹确认，避免误触 */
+  private async runGitCommand(command: GitCommand): Promise<void> {
+    if (command === 'refresh') {
+      await this.refresh();
+      return;
+    }
+
+    if (command === 'pull' || command === 'push') {
+      const ok = await vscode.window.showWarningMessage(
+        `确认执行 git ${command}？`,
+        { modal: true },
+        '执行',
+      );
+      if (ok !== '执行') return;
+    }
+
+    try {
+      const out = await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Window, title: `git ${command}` },
+        () => this.git.run([command]),
+      );
+      // 详细输出只进输出通道，界面只给一条完成提示
+      this.output.appendLine(`$ git ${command}\n${out.slice(-4000)}`);
+      void vscode.window.setStatusBarMessage(`git ${command} 完成`, 3000);
+      await this.refresh();
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      this.output.appendLine(`$ git ${command}\n失败：${message}`);
+      void vscode.window.showErrorMessage(`git ${command} 失败：${message}`);
+    }
+  }
+
+  /** 分支右键菜单动作 */
+  private async runBranchAction(action: BranchAction, branch: string): Promise<void> {
+    try {
+      switch (action) {
+        case 'checkout': {
+          // 远程分支要检出成同名本地分支，否则会进入 detached HEAD
+          const branches = await listBranches(this.git);
+          const ref = branches.find((b) => b.name === branch);
+          const target = ref?.isRemote ? branch.slice(branch.indexOf('/') + 1) : branch;
+          await vscode.window.withProgress(
+            { location: vscode.ProgressLocation.Window, title: `检出 ${target}` },
+            () => this.git.run(['checkout', target]),
+          );
+          break;
+        }
+        case 'create': {
+          const name = await vscode.window.showInputBox({
+            prompt: `从 ${branch} 新建分支`,
+            placeHolder: '新分支名',
+            validateInput: (v) => (v.trim() ? undefined : '分支名不能为空'),
+          });
+          if (!name) return;
+          await this.git.run(['checkout', '-b', name.trim(), branch]);
+          break;
+        }
+        case 'rename': {
+          const name = await vscode.window.showInputBox({
+            prompt: '重命名分支',
+            value: branch,
+            validateInput: (v) => (v.trim() ? undefined : '分支名不能为空'),
+          });
+          if (!name || name.trim() === branch) return;
+          await this.git.run(['branch', '-m', branch, name.trim()]);
+          break;
+        }
+        case 'delete': {
+          const ok = await vscode.window.showWarningMessage(
+            `确认删除分支 ${branch}？该操作不可撤销。`,
+            { modal: true },
+            '删除',
+          );
+          if (ok !== '删除') return;
+          // 用 -D：用户已经过二次确认，避免 -d 因未合并而失败造成困惑
+          await this.git.run(['branch', '-D', branch]);
+          break;
+        }
+      }
+      await this.refresh();
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      void vscode.window.showErrorMessage(`操作失败：${message}`);
     }
   }
 
@@ -231,7 +335,11 @@ export class GitLogPanel {
       // 用户可能快速连续点击不同提交，只保留最后一次的结果
       if (this.disposed || token !== this.fileSeq) return;
 
-      this.post({ type: 'files', hash, files: buildFileTree(changes), fileCount: changes.length });
+      const files = buildFileTree(changes);
+      // 记录扁平顺序，diff 标题栏的上一个/下一个按钮按这个顺序跳
+      this.diffState = { hash, parents, files: flattenFiles(files), index: -1 };
+
+      this.post({ type: 'files', hash, files, fileCount: changes.length });
     } catch (e) {
       this.postError(e);
     }
@@ -239,12 +347,69 @@ export class GitLogPanel {
 
   /** 用 VS Code 原生 diff 视图打开文件对比 */
   private async openDiff(hash: string, parent: string, file: string, oldPath?: string): Promise<void> {
-    const leftRef = parent || EMPTY_TREE_REF;
-    const leftUri = this.buildFileUri(oldPath ?? file, leftRef);
-    const rightUri = this.buildFileUri(file, hash);
-    const title = `${path.posix.basename(file)} (${(parent || 'empty').slice(0, 7)} ↔ ${hash.slice(0, 7)})`;
+    const state = this.diffState;
+    let resolvedOldPath = oldPath;
 
-    await vscode.commands.executeCommand('vscode.diff', leftUri, rightUri, title, { preview: true });
+    if (state && state.hash === hash) {
+      // 记录当前位置，让 diff 标题栏的上下按钮知道从哪个文件继续
+      const idx = state.files.findIndex((f) => f.path === file);
+      if (idx >= 0) {
+        state.index = idx;
+        resolvedOldPath = resolvedOldPath ?? state.files[idx].oldPath;
+      }
+    }
+
+    await this.openDiffFor(file, resolvedOldPath);
+  }
+
+  /**
+   * 真正打开 diff。
+   * 固定放到面板之外的编辑组（上下分屏时就是上方），否则会把 Git Log 面板顶掉。
+   */
+  private async openDiffFor(file: string, oldPath?: string): Promise<void> {
+    const state = this.diffState;
+    if (!state) return;
+
+    const parent = state.parents[0] ?? '';
+    const node = state.files.find((f) => f.path === file);
+    const leftRef = parent || EMPTY_TREE_REF;
+    // 删除的文件右侧没有内容，用空树做右值，diff 才会显示成「整文件删除」
+    const rightRef = node?.status === 'D' ? EMPTY_TREE_REF : state.hash;
+
+    const leftUri = this.buildFileUri(oldPath ?? file, leftRef);
+    const rightUri = this.buildFileUri(file, rightRef);
+    const title = `${path.posix.basename(file)} (${(parent || 'empty').slice(0, 7)} ↔ ${state.hash.slice(0, 7)})`;
+
+    await vscode.commands.executeCommand('vscode.diff', leftUri, rightUri, title, {
+      preview: true,
+      viewColumn: this.diffColumn(),
+    });
+  }
+
+  /** 面板所在列之外的那一列；上下分屏时通常就是上方的编辑区 */
+  private diffColumn(): vscode.ViewColumn {
+    return this.panel.viewColumn === vscode.ViewColumn.One
+      ? vscode.ViewColumn.Two
+      : vscode.ViewColumn.One;
+  }
+
+  /** 供 diff 标题栏按钮调用：在本次提交的文件间前后跳转 */
+  static navigateDiff(delta: number): void {
+    void GitLogPanel.current?.navigateDiff(delta);
+  }
+
+  private async navigateDiff(delta: number): Promise<void> {
+    const state = this.diffState;
+    if (!state || state.files.length === 0) return;
+
+    const count = state.files.length;
+    // 首尾循环，避免到端点后按钮失效
+    const next =
+      state.index < 0 ? (delta > 0 ? 0 : count - 1) : (state.index + delta + count) % count;
+
+    state.index = next;
+    const file = state.files[next];
+    await this.openDiffFor(file.path, file.oldPath);
   }
 
   /** 构造 git 快照 URI；逐段编码避免路径里的 # ? 空格被 URI 解析破坏 */
@@ -314,7 +479,21 @@ export class GitLogPanel {
     for (const d of this.disposables) d.dispose();
     this.disposables.length = 0;
     this.sessions.clear();
+    this.diffState = null;
+    this.output.dispose();
   }
+}
+
+/** 把文件树扁平化，得到与界面展示一致的深度优先文件顺序 */
+function flattenFiles(nodes: FileNode[], out: FileNode[] = []): FileNode[] {
+  for (const node of nodes) {
+    if (node.type === 'dir') {
+      flattenFiles(node.children ?? [], out);
+    } else {
+      out.push(node);
+    }
+  }
+  return out;
 }
 
 /**

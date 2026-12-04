@@ -3,7 +3,7 @@ import * as vscode from 'vscode';
 import { GitCliService } from './git/gitService';
 import { GitContentProvider } from './provider/gitContentProvider';
 import { GitLogPanel } from './panel/gitLogPanel';
-import { GitLogHomeProvider } from './views/gitLogHomeView';
+import { GitLogEntryViewProvider } from './views/gitLogHomeView';
 
 /**
  * 扩展入口。
@@ -20,9 +20,18 @@ export function activate(context: vscode.ExtensionContext): void {
     contentProvider,
   );
 
-  // 活动栏入口：图标本身不能绑命令，用一个单条目 TreeView 承接点击
+  // 活动栏入口：图标不能直接绑命令，用 WebviewView 承接点击并自动拉起面板
   context.subscriptions.push(
-    vscode.window.registerTreeDataProvider('gitJetLog.home', new GitLogHomeProvider()),
+    vscode.window.registerWebviewViewProvider(
+      GitLogEntryViewProvider.viewId,
+      new GitLogEntryViewProvider(),
+    ),
+  );
+
+  // diff 标题栏上的上一个/下一个文件
+  context.subscriptions.push(
+    vscode.commands.registerCommand('gitJetLog.diffPrevFile', () => GitLogPanel.navigateDiff(-1)),
+    vscode.commands.registerCommand('gitJetLog.diffNextFile', () => GitLogPanel.navigateDiff(1)),
   );
 
   context.subscriptions.push(

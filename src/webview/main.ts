@@ -1,4 +1,13 @@
-import type { BranchRef, FileNode, FromWebview, GraphInfo, LogRow, ToWebview } from '../types';
+import type {
+  BranchAction,
+  BranchRef,
+  FileNode,
+  FromWebview,
+  GitCommand,
+  GraphInfo,
+  LogRow,
+  ToWebview,
+} from '../types';
 
 declare function acquireVsCodeApi(): {
   postMessage(message: unknown): void;
@@ -55,6 +64,14 @@ const rowEls: HTMLDivElement[] = [];
 // ---------- 启动 ----------
 setupSplitters();
 must<HTMLButtonElement>('refresh').addEventListener('click', () => post({ type: 'refresh' }));
+
+// 左侧工具栏：刷新 / fetch / pull / push
+document.querySelectorAll<HTMLElement>('[data-git]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    post({ type: 'gitCommand', command: btn.dataset.git as GitCommand });
+  });
+});
+
 post({ type: 'ready' });
 
 // ========== 消息处理 ==========
@@ -288,6 +305,97 @@ branchTreeEl.addEventListener('click', (ev) => {
   post({ type: 'setRef', ref: currentRef });
 });
 
+// ========== 分支右键菜单 ==========
+
+let contextMenu: HTMLDivElement | null = null;
+
+branchTreeEl.addEventListener('contextmenu', (ev) => {
+  const el = (ev.target as HTMLElement).closest('[data-ref]') as HTMLElement | null;
+  const ref = el?.dataset.ref ? branches.find((b) => b.name === el.dataset.ref) : undefined;
+  if (!ref) return;
+
+  ev.preventDefault();
+  showBranchMenu(ev.clientX, ev.clientY, ref);
+});
+
+// 点击空白、按 Esc、滚动都关闭菜单，避免菜单浮在错误位置
+document.addEventListener('click', hideBranchMenu);
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape') hideBranchMenu();
+});
+logViewport.addEventListener('scroll', hideBranchMenu, { passive: true });
+
+function showBranchMenu(x: number, y: number, ref: BranchRef): void {
+  hideBranchMenu();
+
+  // 远程分支只能检出，写操作在本地面分支上做
+  const items: Array<{ label: string; action: BranchAction | 'copy' }> = ref.isRemote
+    ? [{ label: '检出为本地分支', action: 'checkout' }]
+    : [
+        { label: '检出', action: 'checkout' },
+        { label: '从此分支新建分支', action: 'create' },
+        { label: '重命名', action: 'rename' },
+        { label: '删除', action: 'delete' },
+      ];
+  items.push({ label: '复制分支名', action: 'copy' });
+
+  const menu = document.createElement('div');
+  menu.className = 'ctx-menu';
+
+  for (const item of items) {
+    const row = document.createElement('div');
+    row.className = 'ctx-item';
+    if (item.action === 'delete' && !ref.isRemote) row.classList.add('danger');
+    if (item.action !== 'copy' && ref.isCurrent && item.action !== 'create') {
+      // 当前分支不能删除或检出到自己，置灰但不隐藏，保持菜单位置稳定
+      row.classList.add('disabled');
+    }
+    row.textContent = item.label;
+    row.addEventListener('click', () => {
+      hideBranchMenu();
+      if (item.action === 'copy') {
+        copyText(ref.name);
+      } else if (!row.classList.contains('disabled')) {
+        post({ type: 'branchAction', action: item.action, branch: ref.name });
+      }
+    });
+    menu.appendChild(row);
+  }
+
+  document.body.appendChild(menu);
+  contextMenu = menu;
+
+  // 贴边时向内翻转，避免菜单超出视口
+  const rect = menu.getBoundingClientRect();
+  menu.style.left = `${Math.min(x, window.innerWidth - rect.width - 8)}px`;
+  menu.style.top = `${Math.min(y, window.innerHeight - rect.height - 8)}px`;
+}
+
+function hideBranchMenu(): void {
+  contextMenu?.remove();
+  contextMenu = null;
+}
+
+/** 剪贴板写入：Webview 里 clipboard API 可能被拒，失败时退回 execCommand */
+function copyText(text: string): void {
+  if (navigator.clipboard?.writeText) {
+    void navigator.clipboard.writeText(text).catch(() => legacyCopy(text));
+    return;
+  }
+  legacyCopy(text);
+}
+
+function legacyCopy(text: string): void {
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.style.position = 'fixed';
+  area.style.opacity = '0';
+  document.body.appendChild(area);
+  area.select();
+  document.execCommand('copy');
+  area.remove();
+}
+
 // ========== 中间提交列表交互 ==========
 
 logRowsEl.addEventListener('click', (ev) => {
@@ -341,13 +449,14 @@ function renderNode(node: FileNode, depth: number): string {
 
   if (node.type === 'dir') {
     return `<details class="ft-dir" open>
-      <summary style="padding-left:${indent}px"><span class="fname">${esc(node.name)}</span><span class="muted">${countFiles(node)}</span></summary>
+      <summary style="padding-left:${indent}px"><span class="fname">${esc(node.name)}</span><span class="muted">${countFiles(node)} 个文件</span></summary>
       ${(node.children ?? []).map((c) => renderNode(c, depth + 1)).join('')}
     </details>`;
   }
 
-  return `<div class="ft-file" style="padding-left:${indent}px" data-path="${escAttr(node.path)}" data-old="${escAttr(node.oldPath ?? '')}" title="${escAttr(node.path)}">
-    <span class="status s-${node.status}">${node.status ?? '·'}</span><span class="fname">${esc(node.name)}</span>
+  // 整行带上状态类，文件名按变更类型着色：修改蓝、新增绿、删除红
+  return `<div class="ft-file s-${node.status ?? ''}" style="padding-left:${indent}px" data-path="${escAttr(node.path)}" data-old="${escAttr(node.oldPath ?? '')}" title="${escAttr(node.path)}">
+    <span class="status">${node.status ?? '·'}</span><span class="fname">${esc(node.name)}</span>
   </div>`;
 }
 

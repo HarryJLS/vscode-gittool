@@ -37,7 +37,15 @@ export function buildHtml(webview: vscode.Webview, extensionUri: vscode.Uri, non
 <body>
 <div id="app">
   <aside class="pane sidebar" id="sidebar">
-    <div class="pane-head">Branches</div>
+    <div class="pane-head">
+      <span>Branches</span>
+      <span class="toolbar">
+        <button class="icon-btn" data-git="refresh" title="刷新">⟳</button>
+        <button class="icon-btn" data-git="fetch" title="Fetch">⇣</button>
+        <button class="icon-btn" data-git="pull" title="Pull">↓</button>
+        <button class="icon-btn" data-git="push" title="Push">↑</button>
+      </span>
+    </div>
     <div id="branch-tree" class="scroll"></div>
   </aside>
   <div class="splitter" data-gutter="left" title="拖动调整宽度"></div>

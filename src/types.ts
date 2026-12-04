@@ -78,6 +78,12 @@ export type ToWebview =
   | { type: 'loading'; on: boolean }
   | { type: 'error'; message: string };
 
+/** 左侧工具栏可执行的 Git 命令 */
+export type GitCommand = 'refresh' | 'fetch' | 'pull' | 'push';
+
+/** 分支上的右键操作 */
+export type BranchAction = 'checkout' | 'create' | 'delete' | 'rename';
+
 /** Webview → 扩展的消息 */
 export type FromWebview =
   | { type: 'ready' }
@@ -85,4 +91,6 @@ export type FromWebview =
   | { type: 'loadMore'; ref: string }
   | { type: 'selectCommit'; hash: string; parents: string[] }
   | { type: 'openDiff'; hash: string; parent: string; file: string; oldPath?: string }
-  | { type: 'refresh' };
+  | { type: 'refresh' }
+  | { type: 'gitCommand'; command: GitCommand }
+  | { type: 'branchAction'; action: BranchAction; branch: string };

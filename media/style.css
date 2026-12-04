@@ -102,6 +102,62 @@ body.resizing * {
   background: var(--hover);
 }
 
+/* 左侧分支树顶部工具栏 */
+.toolbar {
+  margin-left: auto;
+  display: flex;
+  gap: 2px;
+}
+
+.toolbar .icon-btn {
+  font-size: 13px;
+  padding: 2px 5px;
+  opacity: 0.85;
+}
+
+.toolbar .icon-btn:hover {
+  opacity: 1;
+}
+
+/* 分支右键菜单 */
+.ctx-menu {
+  position: fixed;
+  z-index: 1000;
+  min-width: 160px;
+  padding: 4px;
+  background: var(--vscode-menu-background, #252526);
+  border: 1px solid var(--vscode-menu-border, #454545);
+  border-radius: 4px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+}
+
+.ctx-item {
+  padding: 4px 10px;
+  border-radius: 3px;
+  cursor: pointer;
+  white-space: nowrap;
+  color: var(--vscode-menu-foreground, var(--fg));
+}
+
+.ctx-item:hover {
+  background: var(--vscode-menu-selectionBackground, var(--sel));
+  color: var(--vscode-menu-selectionForeground, var(--sel-fg));
+}
+
+.ctx-item.danger {
+  color: #ef6a7a;
+}
+
+.ctx-item.disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.ctx-item.disabled:hover {
+  background: transparent;
+  color: inherit;
+}
+
 .log-title {
   color: var(--fg);
   font-weight: 600;
@@ -417,27 +473,34 @@ body.resizing * {
 
 .status {
   flex: 0 0 auto;
-  width: 14px;
+  width: 12px;
   text-align: center;
   font-size: 10px;
   font-weight: 700;
+  opacity: 0.9;
 }
 
-.s-A {
+/* 变更类型配色：新增绿、修改蓝、删除红、重命名/复制橙 */
+.ft-file.s-A .fname,
+.ft-file.s-A .status {
   color: #4cbb6c;
 }
 
-.s-M {
-  color: #d9a03c;
+.ft-file.s-M .fname,
+.ft-file.s-M .status {
+  color: #4f9cf0;
 }
 
-.s-D {
+.ft-file.s-D .fname,
+.ft-file.s-D .status {
   color: #ef6a7a;
 }
 
-.s-R,
-.s-C {
-  color: #4f9cf0;
+.ft-file.s-R .fname,
+.ft-file.s-R .status,
+.ft-file.s-C .fname,
+.ft-file.s-C .status {
+  color: #d9a03c;
 }
 
 .empty {

@@ -3,30 +3,48 @@ import * as vscode from 'vscode';
 /**
  * 活动栏入口视图。
  *
- * VS Code 的活动栏图标本身不能直接绑定命令，只能挂在一个 View Container 上，
- * 所以这里用一个只有单条目的 TreeView 作为入口：点击图标后出现「打开 Git Log 面板」，
- * 再点一次即可打开编辑器区域的三栏面板。
+ * VS Code 不允许活动栏图标直接绑定命令，只能挂一个 View Container。
+ * 这里挂一个极简 WebviewView：只要它被显示，就立刻打开（或聚焦）编辑器区的 Git Log 面板，
+ * 用户点一次图标即可看到提交记录，不必再在侧边栏点一次按钮。
  */
-export class GitLogHomeProvider implements vscode.TreeDataProvider<vscode.TreeItem> {
-  private readonly changed = new vscode.EventEmitter<void>();
-  readonly onDidChangeTreeData = this.changed.event;
+export class GitLogEntryViewProvider implements vscode.WebviewViewProvider {
+  static readonly viewId = 'gitJetLog.home';
 
-  /** 允许外部在仓库切换等场景刷新入口文案 */
-  refresh(): void {
-    this.changed.fire();
-  }
+  resolveWebviewView(view: vscode.WebviewView): void {
+    // 不需要脚本，但要允许 command: 链接，作为面板被关掉后的兜底入口
+    view.webview.options = { enableScripts: false, enableCommandUris: true };
+    view.webview.html = placeholderHtml();
 
-  getTreeItem(element: vscode.TreeItem): vscode.TreeItem {
-    return element;
-  }
+    // 面板被关掉后再点图标，视图会重新变为可见，此时再次拉起面板
+    view.onDidChangeVisibility(() => {
+      if (view.visible) void vscode.commands.executeCommand('gitJetLog.open');
+    });
 
-  getChildren(): vscode.TreeItem[] {
-    const item = new vscode.TreeItem('打开 Git Log 面板', vscode.TreeItemCollapsibleState.None);
-    item.iconPath = new vscode.ThemeIcon('git-commit');
-    item.description = '分支树 · 提交图谱 · 文件变更';
-    item.tooltip = '在编辑器区域打开 Git Log 面板';
-    // 点击条目直接触发打开命令
-    item.command = { command: 'gitJetLog.open', title: '打开 Git Log 面板' };
-    return [item];
+    void vscode.commands.executeCommand('gitJetLog.open');
   }
+}
+
+/** 侧边栏只保留一句状态说明，真正的界面在编辑器区面板里 */
+function placeholderHtml(): string {
+  return `<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8" />
+<style>
+  body {
+    margin: 0;
+    padding: 14px;
+    font-family: var(--vscode-font-family, sans-serif);
+    font-size: 12px;
+    line-height: 1.7;
+    color: var(--vscode-descriptionForeground, #9aa0a6);
+  }
+  b { color: var(--vscode-foreground, #ccc); font-weight: 600; }
+  a { color: var(--vscode-textLink-foreground, #4daafc); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+</style></head>
+<body>
+  <b>Git JetLog</b><br />
+  提交面板已在下方的编辑器组打开。<br />
+  若未出现，<a href="command:gitJetLog.open">点此打开面板</a>，<br />
+  或确认当前工作区是一个 Git 仓库。
+</body></html>`;
 }
