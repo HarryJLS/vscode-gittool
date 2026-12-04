@@ -158,6 +158,12 @@ body.resizing * {
   color: inherit;
 }
 
+.ctx-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--vscode-menu-separatorBackground, rgba(255, 255, 255, 0.12));
+}
+
 .log-title {
   color: var(--fg);
   font-weight: 600;

@@ -2,7 +2,7 @@
   "name": "git-jetlog",
   "displayName": "Git JetLog",
   "description": "复刻 JetBrains Git Log 的提交图谱查看器，低内存、低 CPU 占用",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "publisher": "jianglusong",
   "author": {
     "name": "jianglusong"

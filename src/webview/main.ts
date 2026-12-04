@@ -331,35 +331,67 @@ logViewport.addEventListener('scroll', hideBranchMenu, { passive: true });
 function showBranchMenu(x: number, y: number, ref: BranchRef): void {
   hideBranchMenu();
 
-  // 远程分支只能检出，写操作在本地面分支上做
-  const items: Array<{ label: string; action: BranchAction | 'copy' }> = ref.isRemote
-    ? [{ label: '检出为本地分支', action: 'checkout' }]
-    : [
-        { label: '检出', action: 'checkout' },
-        { label: '从此分支新建分支', action: 'create' },
-        { label: '重命名', action: 'rename' },
-        { label: '删除', action: 'delete' },
-      ];
+  const currentName = branches.find((b) => b.isCurrent)?.name ?? '';
+  type MenuAction = BranchAction | 'copy' | 'separator';
+  const items: Array<{ label: string; action: MenuAction }> = [];
+
+  // 第一组：检出 / 新建 / 合并到当前分支
+  if (ref.isRemote) {
+    items.push({ label: '检出为本地分支', action: 'checkout' });
+  } else {
+    items.push({ label: '检出', action: 'checkout' });
+    items.push({ label: '从此分支新建分支', action: 'create' });
+  }
+  if (!ref.isCurrent && currentName) {
+    items.push({ label: `Merge '${ref.name}' into '${currentName}'`, action: 'merge' });
+  }
+
+  // 第二组：同步
+  items.push({ label: '', action: 'separator' });
+  items.push({ label: 'Update', action: 'update' });
+  items.push({ label: 'Push...', action: 'push' });
+
+  // 第三组：分支维护
+  if (!ref.isRemote) {
+    items.push({ label: '', action: 'separator' });
+    items.push({ label: '重命名', action: 'rename' });
+    items.push({ label: '删除', action: 'delete' });
+  }
+
+  items.push({ label: '', action: 'separator' });
   items.push({ label: '复制分支名', action: 'copy' });
 
   const menu = document.createElement('div');
   menu.className = 'ctx-menu';
 
   for (const item of items) {
+    if (item.action === 'separator') {
+      const sep = document.createElement('div');
+      sep.className = 'ctx-sep';
+      menu.appendChild(sep);
+      continue;
+    }
+
     const row = document.createElement('div');
     row.className = 'ctx-item';
-    if (item.action === 'delete' && !ref.isRemote) row.classList.add('danger');
-    if (item.action !== 'copy' && ref.isCurrent && item.action !== 'create') {
-      // 当前分支不能删除或检出到自己，置灰但不隐藏，保持菜单位置稳定
-      row.classList.add('disabled');
-    }
+    if (item.action === 'delete') row.classList.add('danger');
+
+    // 当前分支不能检出/删除/重命名到自己；Push 只能推当前分支；远程分支不能维护
+    const disabled =
+      (ref.isCurrent && (item.action === 'checkout' || item.action === 'rename' || item.action === 'delete')) ||
+      (item.action === 'push' && (!ref.isCurrent || ref.isRemote));
+
+    if (disabled) row.classList.add('disabled');
     row.textContent = item.label;
+
+    // 提到闭包外并用局部常量，回调里才能保留 'separator' 已被排除后的类型收窄
+    const action = item.action;
     row.addEventListener('click', () => {
       hideBranchMenu();
-      if (item.action === 'copy') {
+      if (action === 'copy') {
         copyText(ref.name);
-      } else if (!row.classList.contains('disabled')) {
-        post({ type: 'branchAction', action: item.action, branch: ref.name });
+      } else if (!disabled) {
+        post({ type: 'branchAction', action, branch: ref.name });
       }
     });
     menu.appendChild(row);

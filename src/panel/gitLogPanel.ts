@@ -243,12 +243,110 @@ export class GitLogPanel {
           await this.git.run(['branch', '-D', branch]);
           break;
         }
+        case 'merge': {
+          const current = await this.currentBranchName();
+          if (!current) {
+            void vscode.window.showWarningMessage('当前处于 detached HEAD，无法合并。');
+            return;
+          }
+          if (current === branch) return;
+
+          const ok = await vscode.window.showWarningMessage(
+            `确认把 ${branch} 合并到 ${current}？可能产生冲突。`,
+            { modal: true },
+            '合并',
+          );
+          if (ok !== '合并') return;
+          await vscode.window.withProgress(
+            { location: vscode.ProgressLocation.Window, title: `合并 ${branch}` },
+            // --no-edit 避免在扩展里打开编辑器等待提交信息
+            () => this.git.run(['merge', '--no-edit', branch]),
+          );
+          break;
+        }
+        case 'update': {
+          const ok = await vscode.window.showWarningMessage(
+            `确认更新分支 ${branch}？`,
+            { modal: true },
+            '更新',
+          );
+          if (ok !== '更新') return;
+          await vscode.window.withProgress(
+            { location: vscode.ProgressLocation.Window, title: `更新 ${branch}` },
+            () => this.updateBranch(branch),
+          );
+          break;
+        }
+        case 'push': {
+          const ok = await vscode.window.showWarningMessage(
+            `确认推送分支 ${branch}？`,
+            { modal: true },
+            '推送',
+          );
+          if (ok !== '推送') return;
+          await vscode.window.withProgress(
+            { location: vscode.ProgressLocation.Window, title: `推送 ${branch}` },
+            () => this.pushBranch(branch),
+          );
+          break;
+        }
       }
       await this.refresh();
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       void vscode.window.showErrorMessage(`操作失败：${message}`);
     }
+  }
+
+  /** 当前所在分支名；detached HEAD 时返回空串 */
+  private async currentBranchName(): Promise<string> {
+    const branches = await listBranches(this.git);
+    return branches.find((b) => b.isCurrent)?.name ?? '';
+  }
+
+  /**
+   * Update：把分支更新到远端最新。
+   * - 当前分支：直接 pull（可能产生合并提交，由用户确认过）
+   * - 非当前分支：用 fetch 的 refspec 快进本地分支，不碰工作区
+   * - 远程分支：只 fetch 对应的 remote
+   */
+  private async updateBranch(branch: string): Promise<void> {
+    const branches = await listBranches(this.git);
+    const ref = branches.find((b) => b.name === branch);
+
+    if (ref?.isRemote) {
+      await this.git.run(['fetch', branch.split('/')[0]]);
+      return;
+    }
+
+    if (ref?.isCurrent) {
+      await this.git.run(['pull']);
+      return;
+    }
+
+    if (!ref?.upstream) {
+      void vscode.window.showInformationMessage(`分支 ${branch} 没有上游分支，已跳过更新。`);
+      return;
+    }
+
+    const remote = ref.upstream.split('/')[0];
+    const remoteBranch = ref.upstream.slice(remote.length + 1);
+    // 非当前分支下，这个 refspec 可以安全地快进本地分支
+    await this.git.run(['fetch', remote, `${remoteBranch}:${branch}`]);
+  }
+
+  /** Push：只允许推当前分支；没有上游时自动建立跟踪关系 */
+  private async pushBranch(branch: string): Promise<void> {
+    const branches = await listBranches(this.git);
+    const ref = branches.find((b) => b.name === branch);
+
+    if (!ref?.isCurrent) {
+      void vscode.window.showWarningMessage(`请先检出分支 ${branch} 后再推送。`);
+      return;
+    }
+
+    const args = ref.upstream ? ['push'] : ['push', '-u', 'origin', branch];
+    await this.git.run(args);
   }
 
   /** 首次加载：先取分支列表，再加载默认分支的第一页 */

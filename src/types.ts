@@ -82,7 +82,14 @@ export type ToWebview =
 export type GitCommand = 'refresh' | 'fetch' | 'pull' | 'push';
 
 /** 分支上的右键操作 */
-export type BranchAction = 'checkout' | 'create' | 'delete' | 'rename';
+export type BranchAction =
+  | 'checkout'
+  | 'create'
+  | 'delete'
+  | 'rename'
+  | 'merge'
+  | 'update'
+  | 'push';
 
 /** Webview → 扩展的消息 */
 export type FromWebview =
