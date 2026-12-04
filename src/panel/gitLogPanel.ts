@@ -45,8 +45,6 @@ export class GitLogPanel {
   /** 请求序号：快速切换分支时丢弃过期结果，防止旧响应覆盖新分支 */
   private requestSeq = 0;
   private fileSeq = 0;
-  /** git 命令输出通道，pull/push 的详细结果写这里而不是打断用户 */
-  private readonly output = vscode.window.createOutputChannel('Git JetLog');
   /** 当前提交的扁平文件列表与浏览位置，供 diff 标题栏的上一个/下一个文件跳转使用 */
   private diffState: { hash: string; parents: string[]; files: FileNode[]; index: number } | null = null;
   private loadingMore = false;
@@ -57,6 +55,8 @@ export class GitLogPanel {
     private readonly panel: vscode.WebviewPanel,
     private readonly git: IGitService,
     private readonly repoRoot: string,
+    /** 与扩展共用的输出通道，pull/push 的详细结果写这里而不是打断用户 */
+    private readonly output: vscode.OutputChannel,
   ) {
     const cfg = vscode.workspace.getConfiguration('gitJetLog');
     this.pageSize = Math.max(50, cfg.get<number>('pageSize', 200));
@@ -68,7 +68,12 @@ export class GitLogPanel {
   }
 
   /** 打开（或复用）面板 */
-  static async show(git: IGitService, repoRoot: string, extensionUri: vscode.Uri): Promise<void> {
+  static async show(
+    git: IGitService,
+    repoRoot: string,
+    extensionUri: vscode.Uri,
+    output: vscode.OutputChannel,
+  ): Promise<void> {
     const existing = GitLogPanel.current;
     if (existing) {
       if (existing.repoRoot === repoRoot) {
@@ -94,7 +99,7 @@ export class GitLogPanel {
       },
     );
 
-    const instance = new GitLogPanel(panel, git, repoRoot);
+    const instance = new GitLogPanel(panel, git, repoRoot, output);
     panel.webview.html = buildHtml(panel.webview, extensionUri, getNonce());
     GitLogPanel.current = instance;
 
@@ -480,7 +485,6 @@ export class GitLogPanel {
     this.disposables.length = 0;
     this.sessions.clear();
     this.diffState = null;
-    this.output.dispose();
   }
 }
 

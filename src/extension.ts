@@ -3,7 +3,7 @@ import * as vscode from 'vscode';
 import { GitCliService } from './git/gitService';
 import { GitContentProvider } from './provider/gitContentProvider';
 import { GitLogPanel } from './panel/gitLogPanel';
-import { GitLogEntryViewProvider } from './views/gitLogHomeView';
+import { GitLogHomeProvider } from './views/gitLogHomeView';
 
 /**
  * 扩展入口。
@@ -13,6 +13,11 @@ import { GitLogEntryViewProvider } from './views/gitLogHomeView';
  * 因此即使装了插件也不会有后台开销。
  */
 export function activate(context: vscode.ExtensionContext): void {
+  // 统一输出通道：既承载 git 命令输出，也用来记录激活日志，便于确认运行中的版本
+  const output = vscode.window.createOutputChannel('Git JetLog');
+  context.subscriptions.push(output);
+  output.appendLine(`Git JetLog v${context.extension.packageJSON.version} 已激活`);
+
   // 全局唯一的 diff 内容提供者；多仓库时通过 bind 切换数据源
   const contentProvider = new GitContentProvider();
   context.subscriptions.push(
@@ -20,13 +25,9 @@ export function activate(context: vscode.ExtensionContext): void {
     contentProvider,
   );
 
-  // 活动栏入口：图标不能直接绑命令，用 WebviewView 承接点击并自动拉起面板
-  context.subscriptions.push(
-    vscode.window.registerWebviewViewProvider(
-      GitLogEntryViewProvider.viewId,
-      new GitLogEntryViewProvider(),
-    ),
-  );
+  // 活动栏入口：图标不能直接绑命令，用一个空 TreeView 承接点击，
+  // 视图变为可见时自动拉起编辑器面板，达到「点图标即出面板」的效果
+  registerEntryView(context, output);
 
   // diff 标题栏上的上一个/下一个文件
   context.subscriptions.push(
@@ -45,7 +46,7 @@ export function activate(context: vscode.ExtensionContext): void {
       // 数据源与内容提供者保持同一仓库，否则 diff 会读错快照
       const git = new GitCliService(repoRoot);
       contentProvider.bind(git);
-      await GitLogPanel.show(git, repoRoot, context.extensionUri);
+      await GitLogPanel.show(git, repoRoot, context.extensionUri, output);
     }),
   );
 
@@ -55,6 +56,38 @@ export function activate(context: vscode.ExtensionContext): void {
 
 export function deactivate(): void {
   GitLogPanel.disposeAll();
+}
+
+/**
+ * 注册活动栏入口视图。
+ *
+ * createTreeView 能拿到视图的可见性事件：用户点活动栏图标时，视图由不可见转为可见，
+ * 这里顺势打开（或聚焦）编辑器区的 Git Log 面板，达到「点一下图标就出面板」的效果。
+ * 用 try/catch 兜底：个别窗口类型（如空窗口、远程窗口初始化早期）可能不允许创建树视图。
+ */
+function registerEntryView(context: vscode.ExtensionContext, output: vscode.OutputChannel): void {
+  try {
+    const treeView = vscode.window.createTreeView(GitLogHomeProvider.viewId, {
+      treeDataProvider: new GitLogHomeProvider(),
+    });
+
+    context.subscriptions.push(
+      treeView,
+      treeView.onDidChangeVisibility((e) => {
+        if (e.visible) void vscode.commands.executeCommand('gitJetLog.open');
+      }),
+    );
+
+    // 首次点击图标会同时触发激活，「视图已经可见」时不会再收到可见性变化事件，
+    // 这里补一次判断，保证第一次点图标也能打开面板
+    if (treeView.visible) {
+      setTimeout(() => void vscode.commands.executeCommand('gitJetLog.open'), 0);
+    }
+
+    output.appendLine(`已注册活动栏入口视图 ${GitLogHomeProvider.viewId}`);
+  } catch (e) {
+    output.appendLine(`注册活动栏入口视图失败：${e instanceof Error ? e.message : String(e)}`);
+  }
 }
 
 /** 找出当前工作区里可用的 Git 仓库；多根工作区时让用户选择 */

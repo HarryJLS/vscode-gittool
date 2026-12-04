@@ -2,7 +2,7 @@
   "name": "git-jetlog",
   "displayName": "Git JetLog",
   "description": "复刻 JetBrains Git Log 的提交图谱查看器，低内存、低 CPU 占用",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "publisher": "jianglusong",
   "author": {
     "name": "jianglusong"
@@ -27,7 +27,13 @@
     "commit"
   ],
   "main": "./out/extension.js",
-  "activationEvents": [],
+  "activationEvents": [
+    "onView:gitJetLog.home",
+    "onCommand:gitJetLog.open",
+    "onCommand:gitJetLog.diffPrevFile",
+    "onCommand:gitJetLog.diffNextFile",
+    "workspaceContains:.git"
+  ],
   "contributes": {
     "commands": [
       {
@@ -62,12 +68,16 @@
       "gitJetLog": [
         {
           "id": "gitJetLog.home",
-          "name": "Git Log",
-          "type": "webview",
-          "icon": "media/icon.svg"
+          "name": "Git Log"
         }
       ]
     },
+    "viewsWelcome": [
+      {
+        "view": "gitJetLog.home",
+        "contents": "Git Log 面板已在下方的编辑器组打开。\n[重新打开面板](command:gitJetLog.open)"
+      }
+    ],
     "menus": {
       "editor/title": [
         {
