@@ -11,7 +11,7 @@ export interface IGitService {
   /** 仓库工作区根目录 */
   readonly root: string;
   /** 执行 git 命令，返回 stdout 文本；失败抛 GitError */
-  run(args: string[]): Promise<string>;
+  run(args: string[], input?: string): Promise<string>;
 }
 
 /** git 命令执行失败，携带 stderr 便于上层提示用户 */
@@ -36,8 +36,8 @@ export class GitCliService implements IGitService {
 
   constructor(readonly root: string) {}
 
-  run(args: string[]): Promise<string> {
-    const next = this.chain.then(() => this.exec(args));
+  run(args: string[], input?: string): Promise<string> {
+    const next = this.chain.then(() => this.exec(args, input));
     // 吞掉错误，保证单个命令失败不会让后续队列永久卡死
     this.chain = next.then(
       () => undefined,
@@ -46,7 +46,7 @@ export class GitCliService implements IGitService {
     return next;
   }
 
-  private exec(args: string[]): Promise<string> {
+  private exec(args: string[], input?: string): Promise<string> {
     return new Promise((resolve, reject) => {
       const child = spawn(
         'git',
@@ -83,6 +83,9 @@ export class GitCliService implements IGitService {
         if (err.length < 8192) err += chunk.toString('utf8');
       });
       child.on('error', reject);
+      // blame --contents - 读取编辑器当前内容，包含尚未保存的修改。
+      child.stdin.on('error', () => undefined);
+      child.stdin.end(input);
       child.on('close', (code) => {
         if (code === 0) {
           resolve(Buffer.concat(out).toString('utf8'));

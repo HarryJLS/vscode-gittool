@@ -4,12 +4,13 @@ import { GitCliService } from './git/gitService';
 import { GitContentProvider } from './provider/gitContentProvider';
 import { GitLogPanel } from './panel/gitLogPanel';
 import { GitLogHomeProvider } from './views/gitLogHomeView';
+import { GitBlameProvider } from './provider/gitBlameProvider';
 
 /**
  * 扩展入口。
  *
- * 只做三件事：注册命令、注册 diff 内容提供者、接管面板的创建与销毁。
- * 所有 git 读取都发生在面板首次请求时（懒加载），激活阶段不做任何 IO，
+ * 注册命令、diff 内容与 blame 注释提供者，接管面板的创建与销毁。
+ * Git 读取由面板请求或用户主动开启 blame 触发，激活阶段不做仓库 IO，
  * 因此即使装了插件也不会有后台开销。
  */
 export function activate(context: vscode.ExtensionContext): void {
@@ -28,6 +29,20 @@ export function activate(context: vscode.ExtensionContext): void {
   // 活动栏入口：图标不能直接绑命令，用一个空 TreeView 承接点击，
   // 视图变为可见时自动拉起编辑器面板，达到「点图标即出面板」的效果
   registerEntryView(context, output);
+
+  context.subscriptions.push(new GitBlameProvider(async (repoRoot, hash, file) => {
+    const editor = vscode.window.activeTextEditor;
+    const git = new GitCliService(repoRoot);
+    contentProvider.bind(git);
+    await GitLogPanel.show(git, repoRoot, context.extensionUri, output, hash, true, file);
+    // 首次创建下方分屏需要移动面板，完成后把焦点交还给上方代码。
+    if (editor && vscode.window.visibleTextEditors.includes(editor)
+      && (!vscode.window.activeTextEditor || vscode.window.activeTextEditor === editor)) {
+      await vscode.window.showTextDocument(editor.document, {
+        viewColumn: editor.viewColumn, selection: editor.selection, preserveFocus: false,
+      });
+    }
+  }, output));
 
   // diff 标题栏上的上一个/下一个文件
   context.subscriptions.push(

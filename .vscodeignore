@@ -1,6 +1,8 @@
 .vscode/**
 .github/**
 src/**
+tests/**
+_docs/**
 node_modules/**
 esbuild.js
 tsconfig.json

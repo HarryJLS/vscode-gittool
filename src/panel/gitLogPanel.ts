@@ -22,6 +22,7 @@ interface LogSession {
   layout: GraphLayout;
   loaded: number;
   hasMore: boolean;
+  hashes: Set<string>;
 }
 
 /**
@@ -50,6 +51,9 @@ export class GitLogPanel {
   private loadingMore = false;
   private refreshTimer: ReturnType<typeof setTimeout> | undefined;
   private disposed = false;
+  private webviewReady = false;
+  private pendingCommit: { hash: string; file?: string } | undefined;
+  private navigationSeq = 0;
 
   private constructor(
     private readonly panel: vscode.WebviewPanel,
@@ -73,11 +77,21 @@ export class GitLogPanel {
     repoRoot: string,
     extensionUri: vscode.Uri,
     output: vscode.OutputChannel,
+    commitHash?: string,
+    preserveFocus = false,
+    commitFile?: string,
   ): Promise<void> {
     const existing = GitLogPanel.current;
     if (existing) {
       if (existing.repoRoot === repoRoot) {
-        existing.panel.reveal(undefined, false);
+        if (commitHash) {
+          existing.pendingCommit = { hash: commitHash, file: commitFile };
+          existing.navigationSeq++;
+          existing.requestSeq++;
+          existing.loadingMore = false;
+        }
+        existing.panel.reveal(undefined, preserveFocus);
+        if (commitHash && existing.webviewReady) await existing.revealPendingCommit();
         return;
       }
       // 换了仓库，旧面板的数据已经无意义；dispose 会经 onDidDispose 走到 close 完成清理
@@ -100,6 +114,7 @@ export class GitLogPanel {
     );
 
     const instance = new GitLogPanel(panel, git, repoRoot, output);
+    instance.pendingCommit = commitHash ? { hash: commitHash, file: commitFile } : undefined;
     panel.webview.html = buildHtml(panel.webview, extensionUri, getNonce());
     GitLogPanel.current = instance;
 
@@ -117,6 +132,9 @@ export class GitLogPanel {
   }
 
   private registerEvents(): void {
+    this.panel.onDidChangeViewState((e) => {
+      if (!e.webviewPanel.visible) this.webviewReady = false;
+    }, null, this.disposables);
     this.panel.webview.onDidReceiveMessage(
       (msg: FromWebview) => {
         void this.handleMessage(msg);
@@ -139,9 +157,15 @@ export class GitLogPanel {
 
     switch (msg.type) {
       case 'ready':
-        await this.bootstrap();
+        this.webviewReady = false;
+        await this.bootstrap(this.pendingCommit?.hash ?? (this.currentRef || undefined));
+        if (this.disposed) return;
+        this.webviewReady = true;
+        await this.revealPendingCommit();
         return;
       case 'setRef':
+        this.pendingCommit = undefined;
+        this.navigationSeq++;
         await this.loadFirstPage(msg.ref);
         return;
       case 'loadMore':
@@ -163,6 +187,22 @@ export class GitLogPanel {
         await this.runBranchAction(msg.action, msg.branch);
         return;
     }
+  }
+
+  /** 已加载的提交直接定位；较早或其他分支的提交按该 hash 加载一页历史。 */
+  private async revealPendingCommit(): Promise<void> {
+    const target = this.pendingCommit;
+    if (!target || !this.webviewReady || this.disposed) return;
+    const { hash, file } = target;
+    const token = this.navigationSeq;
+    if (!this.sessions.get(this.currentRef)?.hashes.has(hash)) {
+      await this.loadFirstPage(hash);
+    }
+    if (this.disposed || token !== this.navigationSeq || this.pendingCommit !== target) return;
+    if (!this.sessions.get(this.currentRef)?.hashes.has(hash)) return;
+    this.pendingCommit = undefined;
+    this.post({ type: 'loading', on: false });
+    this.post({ type: 'revealCommit', hash, file });
   }
 
   /** 左侧工具栏的 Git 命令；写操作先弹确认，避免误触 */
@@ -356,7 +396,7 @@ export class GitLogPanel {
       if (this.disposed) return;
 
       // 空仓库没有引用，git log HEAD 会直接报错；这里提前给出可读提示
-      if (branches.length === 0) {
+      if (branches.length === 0 && !preferredRef) {
         this.post({ type: 'init', repoName: path.basename(this.repoRoot), branches: [], currentRef: 'HEAD' });
         this.post({ type: 'error', message: '当前仓库还没有任何提交' });
         return;
@@ -387,12 +427,19 @@ export class GitLogPanel {
       const commits = parseLog(await this.git.run(buildLogArgs(ref, 0, this.pageSize)));
       if (this.disposed || token !== this.requestSeq) return;
 
+      this.fileSeq++;
+      this.diffState = null;
+
       // graph 布局必须从空状态开始，否则和该 ref 的上一轮历史对不上
       const layout = new GraphLayout();
       const rows: LogRow[] = commits.map((c) => ({ ...c, graph: layout.add(c) }));
       const hasMore = commits.length === this.pageSize;
 
-      this.sessions.set(ref, { layout, loaded: commits.length, hasMore });
+      // Blame 可不断定位到不同 hash；旧的临时历史不再使用，避免累积缓存。
+      for (const key of this.sessions.keys()) {
+        if (key !== ref && /^[\da-f]{40,64}$/.test(key)) this.sessions.delete(key);
+      }
+      this.sessions.set(ref, { layout, loaded: commits.length, hasMore, hashes: new Set(commits.map((c) => c.hash)) });
       this.currentRef = ref;
       this.loadingMore = false;
 
@@ -418,6 +465,7 @@ export class GitLogPanel {
       if (this.disposed || token !== this.requestSeq) return;
 
       const rows: LogRow[] = commits.map((c) => ({ ...c, graph: session.layout.add(c) }));
+      for (const commit of commits) session.hashes.add(commit.hash);
       session.loaded += commits.length;
       session.hasMore = commits.length === this.pageSize;
 

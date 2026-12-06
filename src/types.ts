@@ -75,6 +75,7 @@ export type ToWebview =
   | { type: 'init'; repoName: string; branches: BranchRef[]; currentRef: string }
   | { type: 'commits'; ref: string; rows: LogRow[]; hasMore: boolean; reset: boolean }
   | { type: 'files'; hash: string; files: FileNode[]; fileCount: number }
+  | { type: 'revealCommit'; hash: string; file?: string }
   | { type: 'loading'; on: boolean }
   | { type: 'error'; message: string };
 

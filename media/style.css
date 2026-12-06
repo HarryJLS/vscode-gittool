@@ -14,6 +14,22 @@
   --sel-fg: var(--vscode-list-activeSelectionForeground, #ffffff);
   --accent: var(--vscode-focusBorder, #3574f0);
   --side-bg: var(--vscode-sideBar-background, transparent);
+  /* 官网语义配色：https://www.jetbrains.com/help/idea/log-tab.html#CommitsPane */
+  --ref-head: #e5c07b;
+  --ref-local: #6fbd79;
+  --ref-remote: #b18be8;
+  --selected-bg: #294f8c;
+  --selected-fg: #ffffff;
+  --selected-border: var(--vscode-contrastActiveBorder, #78a9ff);
+}
+
+body.vscode-light {
+  --ref-head: #997000;
+  --ref-local: #28753c;
+  --ref-remote: #7952b3;
+  --selected-bg: #c6dbff;
+  --selected-fg: #142a50;
+  --selected-border: #3574f0;
 }
 
 * {
@@ -255,13 +271,22 @@ body.resizing * {
   background: var(--hover);
 }
 
+.branch-row.local .bicon {
+  color: var(--ref-local);
+}
+
+.branch-row.remote .bicon {
+  color: var(--ref-remote);
+}
+
 .branch-row.current .bicon {
-  color: #e5c07b;
+  color: var(--ref-head);
 }
 
 .branch-row.active {
-  background: var(--sel);
-  color: var(--sel-fg);
+  background: var(--selected-bg);
+  color: var(--selected-fg);
+  box-shadow: inset 3px 0 0 var(--selected-border);
 }
 
 .bicon {
@@ -284,7 +309,7 @@ body.resizing * {
 }
 
 .branch-row.active .track {
-  color: var(--sel-fg);
+  color: var(--selected-fg);
   opacity: 0.75;
 }
 
@@ -325,15 +350,28 @@ body.resizing * {
   background: var(--hover);
 }
 
-.row.selected {
-  background: var(--sel);
-  color: var(--sel-fg);
+.row.selected,
+.row.selected:hover {
+  background: var(--selected-bg);
+  color: var(--selected-fg);
+  box-shadow: inset 4px 0 0 var(--selected-border), inset 0 1px 0 var(--selected-border), inset 0 -1px 0 var(--selected-border);
+}
+
+.row.selected .subject {
+  font-weight: 600;
 }
 
 .row.selected .author,
 .row.selected .date {
-  color: var(--sel-fg);
-  opacity: 0.8;
+  color: var(--selected-fg);
+  opacity: 1;
+}
+
+/* 合并记录的文字淡化，选中时仍保留层次；图谱和引用标签保持可辨识。 */
+.row.merge .subject,
+.row.merge .author,
+.row.merge .date {
+  opacity: 0.6;
 }
 
 .row .graph {
@@ -398,20 +436,20 @@ body.resizing * {
 }
 
 .chip.head {
-  background: #3d6d3d;
-  border-color: #4f8f4f;
-  color: #dff5df;
+  background: #665325;
+  border-color: var(--ref-head);
+  color: #fff0b5;
 }
 
 .chip.branch {
-  background: #2f4f73;
-  border-color: #3f6a99;
-  color: #dce8f7;
+  background: #315c3b;
+  border-color: var(--ref-local);
+  color: #dff5df;
 }
 
 .chip.remote {
   background: #5a3f73;
-  border-color: #7a559a;
+  border-color: var(--ref-remote);
   color: #eddcf7;
 }
 
@@ -420,6 +458,10 @@ body.resizing * {
   border-color: #8f7a3a;
   color: #f7edd8;
 }
+
+body.vscode-light .chip.head { background: #fff1b8; color: #664b00; }
+body.vscode-light .chip.branch { background: #d7eedb; color: #215f30; }
+body.vscode-light .chip.remote { background: #eadffc; color: #644294; }
 
 /* ===== 右侧文件树（仿 JetBrains：层级引导线 + 文件夹图标） ===== */
 
@@ -444,6 +486,13 @@ body.resizing * {
 .ft-row:hover,
 .ft-file:hover {
   background: var(--hover);
+}
+
+.ft-file.selected,
+.ft-file.selected:hover {
+  background: var(--selected-bg);
+  color: var(--selected-fg);
+  box-shadow: inset 4px 0 0 var(--selected-border), inset 0 1px 0 var(--selected-border), inset 0 -1px 0 var(--selected-border);
 }
 
 .ft-dir > summary {
@@ -541,6 +590,11 @@ body.resizing * {
 .ft-file.s-C .fname,
 .ft-file.s-C .status {
   color: #d9a03c;
+}
+
+.ft-file.selected .fname,
+.ft-file.selected .status {
+  color: var(--sel-fg);
 }
 
 .empty {

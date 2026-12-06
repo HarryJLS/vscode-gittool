@@ -9,6 +9,7 @@ import type {
   ToWebview,
 } from '../types';
 import { fileIcon, folderIconPair } from './icons';
+import { refPresentation } from './refPresentation';
 
 declare function acquireVsCodeApi(): {
   postMessage(message: unknown): void;
@@ -56,6 +57,7 @@ let repoName = '';
 let rows: LogRow[] = [];
 let selectedHash = '';
 let selectedRow: LogRow | null = null;
+let selectedFilePath = '';
 let hasMore = false;
 let loadingMore = false;
 /** 行内容版本号：切换分支或选中态变化时递增，强制虚拟列表刷新缓存 */
@@ -87,7 +89,7 @@ window.addEventListener('message', (ev: MessageEvent) => {
       branches = msg.branches;
       currentRef = msg.currentRef;
       repoName = msg.repoName;
-      logTitleEl.textContent = msg.currentRef;
+      logTitleEl.textContent = refLabel(msg.currentRef);
       renderBranches();
       break;
 
@@ -100,11 +102,12 @@ window.addEventListener('message', (ev: MessageEvent) => {
         rows = msg.rows;
         selectedHash = '';
         selectedRow = null;
+        selectedFilePath = '';
         rowVersion++;
         logViewport.scrollTop = 0;
         fileTreeEl.innerHTML = '';
         commitSummaryEl.textContent = '未选择提交';
-        logTitleEl.textContent = msg.ref;
+        logTitleEl.textContent = refLabel(msg.ref);
         renderBranches();
       } else {
         rows = rows.concat(msg.rows);
@@ -118,8 +121,17 @@ window.addEventListener('message', (ev: MessageEvent) => {
     }
 
     case 'files':
-      renderFiles(msg);
+      if (msg.hash === selectedHash) renderFiles(msg);
       break;
+
+    case 'revealCommit': {
+      const index = rows.findIndex((row) => row.hash === msg.hash);
+      if (index < 0) break;
+      selectCommit(rows[index], msg.file);
+      logViewport.scrollTop = Math.max(0, index * ROW_H - logViewport.clientHeight / 2 + ROW_H / 2);
+      layoutRows();
+      break;
+    }
 
     case 'loading':
       setStatus(msg.on ? '加载中…' : '');
@@ -202,6 +214,9 @@ function layoutRows(): void {
 
 function fillRow(el: HTMLDivElement, row: LogRow): void {
   el.classList.toggle('selected', row.hash === selectedHash);
+  // 根据父提交识别合并，避免普通提交的说明含有 Merge 时被误判；复用行时也同步清除。
+  el.classList.toggle('merge', row.parents.length > 1);
+  el.setAttribute('aria-selected', String(row.hash === selectedHash));
   el.innerHTML =
     `<span class="graph">${graphSvg(row.graph)}</span>` +
     `<span class="msg">${refChips(row.refs)}<span class="subject">${esc(row.subject)}</span></span>` +
@@ -276,7 +291,7 @@ function renderBranches(): void {
 
 function branchRow(ref: BranchRef): string {
   const icon = ref.isCurrent ? '◉' : ref.isRemote ? '○' : '●';
-  const cls = ['branch-row', ref.isCurrent ? 'current' : '', ref.name === currentRef ? 'active' : '']
+  const cls = ['branch-row', ref.isRemote ? 'remote' : 'local', ref.isCurrent ? 'current' : '', ref.name === currentRef ? 'active' : '']
     .filter(Boolean)
     .join(' ');
 
@@ -285,7 +300,7 @@ function branchRow(ref: BranchRef): string {
       ? `<span class="track">${ref.ahead ? `↑${ref.ahead}` : ''}${ref.behind ? ` ↓${ref.behind}` : ''}</span>`
       : '';
 
-  return `<div class="${cls}" data-ref="${escAttr(ref.name)}" title="${escAttr(ref.name)}">
+  return `<div class="${cls}" data-ref="${escAttr(ref.name)}" aria-selected="${ref.name === currentRef}" title="${escAttr(ref.name)}">
     <span class="bicon">${icon}</span><span class="bname">${esc(ref.name)}</span>${track}</div>`;
 }
 
@@ -443,8 +458,12 @@ logRowsEl.addEventListener('click', (ev) => {
   if (row) selectCommit(row);
 });
 
-function selectCommit(row: LogRow): void {
-  if (selectedRow?.hash === row.hash) return;
+function selectCommit(row: LogRow, file = ''): void {
+  selectedFilePath = file;
+  if (selectedRow?.hash === row.hash) {
+    highlightSelectedFile();
+    return;
+  }
 
   selectedRow = row;
   selectedHash = row.hash;
@@ -489,6 +508,26 @@ function renderFiles(msg: Extract<ToWebview, { type: 'files' }>): void {
     </summary>
     <div class="ft-children">${msg.files.map((n) => renderNode(n)).join('')}</div>
   </details>`;
+  highlightSelectedFile();
+}
+
+/** 只匹配完整路径，避免同名文件误选；定位时展开父目录并滚动到目标。 */
+function highlightSelectedFile(): void {
+  const elements = Array.from(fileTreeEl.querySelectorAll<HTMLElement>('.ft-file'));
+  const target = elements.find((el) => el.dataset.path === selectedFilePath)
+    ?? elements.find((el) => !!selectedFilePath && el.dataset.old === selectedFilePath);
+  for (const el of elements) {
+    el.classList.toggle('selected', el === target);
+    el.setAttribute('aria-selected', String(el === target));
+  }
+  if (!target) return;
+  for (let parent = target.parentElement; parent && parent !== fileTreeEl; parent = parent.parentElement) {
+    if (parent instanceof HTMLDetailsElement) parent.open = true;
+  }
+  // 仅滚动文件树，避免 scrollIntoView 连带改变提交列表的位置。
+  const treeRect = fileTreeEl.getBoundingClientRect();
+  const targetRect = target.getBoundingClientRect();
+  fileTreeEl.scrollTop += targetRect.top - treeRect.top - fileTreeEl.clientHeight / 2 + targetRect.height / 2;
 }
 
 /**
@@ -526,6 +565,9 @@ function countFiles(node: FileNode): number {
 fileTreeEl.addEventListener('click', (ev) => {
   const el = (ev.target as HTMLElement).closest('.ft-file') as HTMLElement | null;
   if (!el?.dataset.path || !selectedRow) return;
+
+  selectedFilePath = el.dataset.path;
+  highlightSelectedFile();
 
   post({
     type: 'openDiff',
@@ -592,21 +634,8 @@ function refChips(refs: string[]): string {
 
   return refs
     .map((ref) => {
-      let text = ref;
-      let cls = 'chip';
-      if (ref.startsWith('HEAD -> ')) {
-        text = 'HEAD';
-        cls += ' head';
-      } else if (ref.startsWith('tag: ')) {
-        text = ref.slice(5);
-        cls += ' tag';
-      } else if (ref.includes('/')) {
-        // 带前缀的通常是远程分支，例如 origin/master
-        cls += ' remote';
-      } else {
-        cls += ' branch';
-      }
-      return `<span class="${cls}">${esc(text)}</span>`;
+      const { text, kind } = refPresentation(ref, branches);
+      return `<span class="chip ${kind}">${esc(text)}</span>`;
     })
     .join('');
 }
@@ -616,6 +645,10 @@ function fmtDate(iso: string): string {
   if (Number.isNaN(d.getTime())) return iso;
   const pad = (n: number): string => String(n).padStart(2, '0');
   return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function refLabel(ref: string): string {
+  return /^[\da-f]{40,64}$/.test(ref) ? `提交 ${ref.slice(0, 7)}` : ref;
 }
 
 function clamp(v: number, lo: number, hi: number): number {

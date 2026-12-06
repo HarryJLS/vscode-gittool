@@ -2,7 +2,7 @@
   "name": "git-jetlog",
   "displayName": "Git JetLog",
   "description": "复刻 JetBrains Git Log 的提交图谱查看器，低内存、低 CPU 占用",
-  "version": "0.4.1",
+  "version": "0.4.4",
   "publisher": "jianglusong",
   "author": {
     "name": "jianglusong"
@@ -32,7 +32,9 @@
     "onCommand:gitJetLog.open",
     "onCommand:gitJetLog.diffPrevFile",
     "onCommand:gitJetLog.diffNextFile",
-    "workspaceContains:.git"
+    "workspaceContains:.git",
+    "onCommand:gitJetLog.toggleBlame",
+    "onCommand:gitJetLog.showBlameCommit"
   ],
   "contributes": {
     "commands": [
@@ -53,6 +55,18 @@
         "title": "下一个变更文件",
         "category": "Git JetLog",
         "icon": "$(arrow-down)"
+      },
+      {
+        "command": "gitJetLog.toggleBlame",
+        "title": "开启/关闭 Git Blame",
+        "category": "Git JetLog",
+        "icon": "$(git-commit)"
+      },
+      {
+        "command": "gitJetLog.showBlameCommit",
+        "title": "在 Git Log 中查看此行提交",
+        "category": "Git JetLog",
+        "icon": "$(git-commit)"
       }
     ],
     "viewsContainers": {
@@ -94,6 +108,35 @@
           "command": "gitJetLog.diffNextFile",
           "when": "resourceScheme == git-jetlog",
           "group": "navigation@2"
+        },
+        {
+          "command": "gitJetLog.toggleBlame",
+          "when": "resourceScheme == file",
+          "group": "navigation@11"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "gitJetLog.toggleBlame",
+          "when": "resourceScheme == file",
+          "group": "gitJetLog@1"
+        },
+        {
+          "command": "gitJetLog.showBlameCommit",
+          "when": "resourceScheme == file && gitJetLog.blameEnabled",
+          "group": "gitJetLog@2"
+        }
+      ],
+      "editor/lineNumber/context": [
+        {
+          "command": "gitJetLog.toggleBlame",
+          "when": "resourceScheme == file",
+          "group": "gitJetLog@1"
+        },
+        {
+          "command": "gitJetLog.showBlameCommit",
+          "when": "resourceScheme == file && gitJetLog.blameEnabled",
+          "group": "gitJetLog@2"
         }
       ]
     },
@@ -124,7 +167,8 @@
     "compile": "node esbuild.js",
     "watch": "node esbuild.js --watch",
     "typecheck": "tsc --noEmit",
-    "package": "node esbuild.js --production && vsce package --no-dependencies"
+    "package": "node esbuild.js --production && vsce package --no-dependencies",
+    "test": "node --test tests/*.test.cjs"
   },
   "devDependencies": {
     "@types/node": "^20.11.30",
