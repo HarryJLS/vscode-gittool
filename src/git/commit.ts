@@ -11,6 +11,8 @@ import type {
 import type { IGitService } from './gitService';
 
 const UNMERGED_CODES = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
+const RE_AHEAD = /\bahead (\d+)/;
+const RE_BEHIND = /\bbehind (\d+)/;
 
 export interface CommitResult {
   hash: string;
@@ -21,6 +23,83 @@ export interface CommitResult {
 
 export interface RollbackOptions {
   deleteUnversioned: boolean;
+}
+
+export interface CommitSnapshot {
+  summary: CommitRepoSummary;
+  changes: WorkingFileChange[];
+  lastCommit: LastCommitInfo | null;
+}
+
+interface ParsedBranchHeader {
+  branch: string;
+  upstream: string;
+  ahead: number;
+  behind: number;
+  hasHead: boolean;
+  detached: boolean;
+}
+
+/**
+ * 解析 `git status --porcelain=v1 -b -z` 的首条分支头记录（不含前导 `## `）。
+ * 依赖 GitCliService 固定的 LC_ALL=C 环境。
+ */
+export function parseBranchHeader(rawHeader: string): ParsedBranchHeader {
+  const text = rawHeader.startsWith('## ') ? rawHeader.slice(3).trim() : rawHeader.trim();
+
+  if (text.startsWith('No commits yet on ')) {
+    return {
+      branch: text.slice('No commits yet on '.length),
+      upstream: '',
+      ahead: 0,
+      behind: 0,
+      hasHead: false,
+      detached: false,
+    };
+  }
+  if (text.startsWith('Initial commit on ')) {
+    return {
+      branch: text.slice('Initial commit on '.length),
+      upstream: '',
+      ahead: 0,
+      behind: 0,
+      hasHead: false,
+      detached: false,
+    };
+  }
+  if (text === 'HEAD (no branch)' || text.startsWith('HEAD (')) {
+    return {
+      branch: 'HEAD',
+      upstream: '',
+      ahead: 0,
+      behind: 0,
+      hasHead: true,
+      detached: true,
+    };
+  }
+
+  let refPart = text;
+  let track = '';
+  const trackMatch = /\s+\[([^\]]+)\]$/.exec(text);
+  if (trackMatch) {
+    refPart = text.slice(0, trackMatch.index);
+    track = trackMatch[1];
+  }
+
+  const dotsIdx = refPart.indexOf('...');
+  const branch = dotsIdx >= 0 ? refPart.slice(0, dotsIdx) : refPart;
+  const upstream = dotsIdx >= 0 ? refPart.slice(dotsIdx + 3) : '';
+  const aheadMatch = track ? RE_AHEAD.exec(track) : null;
+  const behindMatch = track ? RE_BEHIND.exec(track) : null;
+
+  return {
+    branch: branch || 'HEAD',
+    upstream,
+    ahead: aheadMatch ? Number(aheadMatch[1]) : 0,
+    behind: behindMatch ? Number(behindMatch[1]) : 0,
+    hasHead: true,
+    detached: false,
+  };
 }
 
 /**
@@ -40,6 +119,8 @@ export function parsePorcelainStatus(out: string): WorkingFileChange[] {
     if (!entry || entry.length < 3) continue;
 
     const xy = entry.slice(0, 2);
+    // 跳过 `git status -b` 输出的分支头记录
+    if (xy === '##') continue;
     const filePath = entry.slice(3);
     if (!filePath || xy === '!!') continue;
 
@@ -95,40 +176,82 @@ export async function getWorkingStatus(git: IGitService): Promise<WorkingFileCha
   return parsePorcelainStatus(out);
 }
 
-/** 读取当前仓库的分支、上游领先/落后计数、HEAD 与合并状态 */
-export async function getRepoSummary(git: IGitService): Promise<CommitRepoSummary> {
-  const hasHead = await refExists(git, 'HEAD');
-  const isMerging = await refExists(git, 'MERGE_HEAD');
-
-  let branch = '';
+/** 获取实际 .git 目录绝对路径（同时兼容 worktree 与 submodule） */
+export async function resolveGitDir(git: IGitService): Promise<string | undefined> {
   try {
-    branch = (await git.run(['symbolic-ref', '--short', 'HEAD'])).trim();
+    const out = await git.run(['rev-parse', '--absolute-git-dir']);
+    return out.trim() || undefined;
   } catch {
-    if (hasHead) {
-      try {
-        branch = (await git.run(['rev-parse', '--short', 'HEAD'])).trim();
-      } catch {
-        branch = 'HEAD';
-      }
-    } else {
-      branch = 'HEAD';
+    return undefined;
+  }
+}
+
+async function isMergingRepo(git: IGitService, gitDir?: string): Promise<boolean> {
+  if (gitDir) {
+    try {
+      await fs.access(path.join(gitDir, 'MERGE_HEAD'));
+      return true;
+    } catch {
+      return false;
     }
   }
+  return refExists(git, 'MERGE_HEAD');
+}
 
-  let upstream = '';
-  let ahead = 0;
-  let behind = 0;
-  if (hasHead) {
+/**
+ * 单次刷新所需的全量快照：用 1 次 `status --porcelain=v1 -b -z -uall` 同时拿到
+ * 分支/上游/领先落后与全部工作区变更，避免每次保存触发 6~8 个串行 git 进程。
+ */
+export async function getCommitSnapshot(
+  git: IGitService,
+  gitDir?: string,
+): Promise<CommitSnapshot> {
+  const [statusOut, isMerging] = await Promise.all([
+    git.run(['status', '--porcelain=v1', '-b', '-z', '-uall']),
+    isMergingRepo(git, gitDir),
+  ]);
+
+  const firstNul = statusOut.indexOf('\0');
+  const headerRaw = firstNul >= 0 ? statusOut.slice(0, firstNul) : statusOut;
+  const parsed = parseBranchHeader(headerRaw);
+  const changes = parsePorcelainStatus(firstNul >= 0 ? statusOut.slice(firstNul + 1) : '');
+
+  const lastCommit = parsed.hasHead ? await getLastCommit(git) : null;
+  const branch = parsed.detached ? (lastCommit?.shortHash || 'HEAD') : parsed.branch;
+
+  return {
+    summary: {
+      root: git.root,
+      name: path.basename(git.root),
+      branch,
+      upstream: parsed.upstream,
+      ahead: parsed.ahead,
+      behind: parsed.behind,
+      hasHead: parsed.hasHead,
+      isMerging,
+    },
+    changes,
+    lastCommit,
+  };
+}
+
+/** 读取当前仓库的分支、上游领先/落后计数、HEAD 与合并状态 */
+export async function getRepoSummary(git: IGitService, gitDir?: string): Promise<CommitRepoSummary> {
+  const [statusOut, isMerging] = await Promise.all([
+    git.run(['status', '--porcelain=v1', '-b', '-z', '--untracked-files=no']),
+    isMergingRepo(git, gitDir),
+  ]);
+
+  const firstNul = statusOut.indexOf('\0');
+  const headerRaw = firstNul >= 0 ? statusOut.slice(0, firstNul) : statusOut;
+  const parsed = parseBranchHeader(headerRaw);
+
+  let branch = parsed.branch;
+  if (parsed.detached && parsed.hasHead) {
     try {
-      upstream = (await git.run(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'])).trim();
-      if (upstream) {
-        const counts = (await git.run(['rev-list', '--left-right', '--count', `${upstream}...HEAD`])).trim();
-        const [b, a] = counts.split(/\s+/).map((n) => Number(n) || 0);
-        behind = b ?? 0;
-        ahead = a ?? 0;
-      }
+      branch = (await git.run(['rev-parse', '--short', 'HEAD'])).trim() || 'HEAD';
     } catch {
-      upstream = '';
+      branch = 'HEAD';
     }
   }
 
@@ -136,10 +259,10 @@ export async function getRepoSummary(git: IGitService): Promise<CommitRepoSummar
     root: git.root,
     name: path.basename(git.root),
     branch,
-    upstream,
-    ahead,
-    behind,
-    hasHead,
+    upstream: parsed.upstream,
+    ahead: parsed.ahead,
+    behind: parsed.behind,
+    hasHead: parsed.hasHead,
     isMerging,
   };
 }
@@ -240,8 +363,9 @@ export async function commitChanges(
     await git.run(['commit', '--only', ...commitFlags, '-F', '-'], trimmed);
   } else if (!hasHead) {
     // 空仓库首次提交不支持 --only：若暂存区存在未勾选文件，先临时移出，提交后再恢复
+    const selectedSet = new Set(uniquePaths);
     const unrelatedStaged = statusList
-      .filter((s) => s.staged && !uniquePaths.includes(s.path))
+      .filter((s) => s.staged && !selectedSet.has(s.path))
       .map((s) => s.path);
 
     if (unrelatedStaged.length > 0) {
@@ -309,6 +433,14 @@ async function pushCurrentBranch(git: IGitService): Promise<void> {
     return;
   }
 
+  // detached HEAD 时没有本地分支名，不能直接用短 hash 推送
+  let localBranch = '';
+  try {
+    localBranch = (await git.run(['symbolic-ref', '--short', 'HEAD'])).trim();
+  } catch {
+    throw new Error('当前处于 detached HEAD 状态，请先切换到本地分支后再推送');
+  }
+
   const remotes = (await git.run(['remote']))
     .split(/\r?\n/)
     .map((r) => r.trim())
@@ -317,7 +449,7 @@ async function pushCurrentBranch(git: IGitService): Promise<void> {
     throw new Error('当前仓库没有配置远程仓库（remote）');
   }
   const remote = remotes.includes('origin') ? 'origin' : remotes[0];
-  await git.run(['push', '-u', remote, summary.branch]);
+  await git.run(['push', '-u', remote, localBranch]);
 }
 
 /**
@@ -379,6 +511,11 @@ export async function rollbackFiles(
       if (newInHead) {
         await git.run(['checkout', 'HEAD', '--', item.path]);
       } else {
+        await removeRepoFile(git.root, item.path);
+      }
+    } else {
+      await git.run(['rm', '--cached', '-q', '--', ...resetPaths]);
+      if (options.deleteUnversioned) {
         await removeRepoFile(git.root, item.path);
       }
     }

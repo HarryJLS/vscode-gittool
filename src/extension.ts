@@ -32,6 +32,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const diffNavigator = new DiffNavigator();
   context.subscriptions.push(diffNavigator);
   GitLogPanel.bindNavigator(diffNavigator);
+  GitLogPanel.bindContentProvider(contentProvider);
 
   // 活动栏入口：图标不能直接绑命令，用一个空 TreeView 承接点击，
   // 视图变为可见时自动拉起编辑器面板，达到「点图标即出面板」的效果
@@ -46,6 +47,7 @@ export function activate(context: vscode.ExtensionContext): void {
     undefined,
     diffNavigator,
   );
+  GitLogPanel.bindCommitViewRefresh((repoRoot) => commitView.refreshIfVisible(repoRoot));
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(GitCommitViewProvider.viewId, commitView, {
       webviewOptions: { retainContextWhenHidden: false },

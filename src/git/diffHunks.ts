@@ -136,10 +136,11 @@ function myersDiff(a: string[], b: string[]): EditOp[] | null {
   const maxD = Math.min(n + m, MAX_MYERS_D);
   const offset = maxD;
   const v = new Int32Array(2 * maxD + 1);
+  // trace[d] 只保存第 d 步回溯实际需要的 [- (d - 1), d - 1] 区间，避免每步整段拷贝 v
   const trace: Int32Array[] = [];
 
   for (let d = 0; d <= maxD; d++) {
-    trace.push(v.slice());
+    trace.push(d === 0 ? new Int32Array(0) : v.slice(offset - (d - 1), offset + d));
     for (let k = -d; k <= d; k += 2) {
       let x: number;
       if (k === -d || (k !== d && v[k - 1 + offset] < v[k + 1 + offset])) {
@@ -154,7 +155,7 @@ function myersDiff(a: string[], b: string[]): EditOp[] | null {
       }
       v[k + offset] = x;
       if (x >= n && y >= m) {
-        return backtrack(trace, offset, n, m);
+        return backtrack(trace, n, m);
       }
     }
   }
@@ -162,17 +163,18 @@ function myersDiff(a: string[], b: string[]): EditOp[] | null {
   return null;
 }
 
-function backtrack(trace: Int32Array[], offset: number, n: number, m: number): EditOp[] {
+function backtrack(trace: Int32Array[], n: number, m: number): EditOp[] {
   const ops: EditOp[] = [];
   let x = n;
   let y = m;
 
   for (let d = trace.length - 1; d > 0; d--) {
     const prev = trace[d];
+    const localOffset = d - 1;
     const k = x - y;
     const prevK =
-      k === -d || (k !== d && prev[k - 1 + offset] < prev[k + 1 + offset]) ? k + 1 : k - 1;
-    const prevX = prev[prevK + offset];
+      k === -d || (k !== d && prev[k - 1 + localOffset] < prev[k + 1 + localOffset]) ? k + 1 : k - 1;
+    const prevX = prev[prevK + localOffset];
     const prevY = prevX - prevK;
 
     while (x > prevX && y > prevY) {

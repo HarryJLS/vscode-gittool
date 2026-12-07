@@ -1,11 +1,25 @@
 import * as vscode from 'vscode';
-import type { IGitService } from '../git/gitService';
+import {
+  GitBinaryError,
+  GitOutputLimitError,
+  type IGitService,
+} from '../git/gitService';
 
 /** 表示"空树"的哨兵值：新增文件的 diff 左侧用它生成空内容 */
 export const EMPTY_TREE_REF = 'EMPTY';
 
 /** 单文件内容上限，超过就不再预览，防止大文件把渲染进程内存打满 */
 const MAX_CONTENT_BYTES = 1_500_000;
+
+/** 构造 git-jetlog 快照 URI；逐段编码避免路径里的 # ? 空格被 URI 解析破坏 */
+export function buildSnapshotUri(filePath: string, sha: string): vscode.Uri {
+  const encoded = filePath.split('/').map(encodeURIComponent).join('/');
+  return vscode.Uri.from({
+    scheme: GitContentProvider.scheme,
+    path: `/${encoded}`,
+    query: `sha=${sha}`,
+  });
+}
 
 /**
  * 为原生 diff 编辑器提供某个提交快照下的文件内容。
@@ -19,16 +33,15 @@ const MAX_CONTENT_BYTES = 1_500_000;
 export class GitContentProvider implements vscode.TextDocumentContentProvider, vscode.Disposable {
   static readonly scheme = 'git-jetlog';
 
-  /** 小型 LRU 缓存：反复点同一个文件时避免重复解析，同时设上限防止无限增长 */
+  /** 小型 LRU 缓存：键包含仓库根路径，多仓库切换或重复 bind 时无需清空缓存 */
   private readonly cache = new Map<string, string>();
   private static readonly CACHE_LIMIT = 64;
   /** 当前绑定的仓库；多根工作区切换仓库时由外部重绑，避免注册多个同名 scheme */
   private git: IGitService | undefined;
 
-  /** 绑定（或切换）数据源。切换仓库时清空缓存，防止 sha 冲突读到旧内容 */
+  /** 绑定（或切换）数据源；缓存键已隔离仓库根路径，避免重复 bind 使 LRU 失效 */
   bind(git: IGitService): void {
     this.git = git;
-    this.cache.clear();
   }
 
   async provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
@@ -42,7 +55,7 @@ export class GitContentProvider implements vscode.TextDocumentContentProvider, v
     if (!git) return '// 尚未绑定仓库';
 
     const immutableSha = /^[\da-f]{40,64}$/i.test(sha);
-    const key = `${sha}:${filePath}`;
+    const key = `${git.root}\0${sha}:${filePath}`;
     if (immutableSha) {
       const cached = this.cache.get(key);
       if (cached !== undefined) {
@@ -55,13 +68,26 @@ export class GitContentProvider implements vscode.TextDocumentContentProvider, v
 
     let content: string;
     try {
-      content = await git.run(['show', `${sha}:${filePath}`]);
+      content = await git.run(['show', `${sha}:${filePath}`], undefined, {
+        maxBytes: MAX_CONTENT_BYTES,
+        rejectBinary: true,
+      });
     } catch (e) {
+      const errName =
+        typeof e === 'object' && e !== null && 'name' in e
+          ? String((e as { name: unknown }).name)
+          : '';
+      if (e instanceof GitBinaryError || errName === 'GitBinaryError') {
+        return '// 二进制文件，无法以文本形式预览';
+      }
+      if (e instanceof GitOutputLimitError || errName === 'GitOutputLimitError') {
+        return `// 文件超过 ${Math.round(MAX_CONTENT_BYTES / 1024)} KB 预览上限，已跳过以节省内存`;
+      }
       const reason = e instanceof Error ? e.message : String(e);
       return `// 无法读取该文件在 ${sha.slice(0, 7)} 中的内容\n// ${reason}`;
     }
 
-    // 二进制内容含 NUL 字符，转文本没有意义，也不该进缓存
+    // 二进制内容含 NUL 字符，转文本没有意义，也不该进缓存（兼容非流式 mock 实现）
     if (content.includes('\u0000')) {
       return '// 二进制文件，无法以文本形式预览';
     }

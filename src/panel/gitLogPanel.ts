@@ -12,10 +12,11 @@ import type {
 import { GraphLayout } from '../git/graphLayout';
 import { buildLogArgs, parseLog } from '../git/logParser';
 import { listBranches } from '../git/branches';
+import { resolveGitDir } from '../git/commit';
 import { buildFileTree, listChangedFiles } from '../git/fileTree';
 import type { IGitService } from '../git/gitService';
 import type { DiffNavigator, OpenedDiffInfo } from '../provider/diffNavigator';
-import { EMPTY_TREE_REF, GitContentProvider } from '../provider/gitContentProvider';
+import { buildSnapshotUri, EMPTY_TREE_REF, GitContentProvider } from '../provider/gitContentProvider';
 import { buildHtml, getNonce } from './html';
 
 /** 单个 ref 的分页游标与 graph 状态；不同分支各自独立，避免连线串扰 */
@@ -32,6 +33,10 @@ interface DiffSessionState {
   parents: string[];
   files: FileNode[];
   index: number;
+  /** 按需懒构建的 O(1) 索引：`${leftUri}\0${rightUri}` -> 文件下标 */
+  tabIndex?: Map<string, number>;
+  /** 按需懒构建的 O(1) 索引：单个 diff URI（优先右侧，次选左侧）-> 文件下标 */
+  editorIndex?: Map<string, number>;
 }
 
 /**
@@ -46,6 +51,8 @@ interface DiffSessionState {
 export class GitLogPanel {
   private static current: GitLogPanel | undefined;
   private static navigator: DiffNavigator | undefined;
+  private static contentProvider: GitContentProvider | undefined;
+  private static onDidMutateRepo: ((repoRoot: string) => void) | undefined;
 
   private readonly disposables: vscode.Disposable[] = [];
   private readonly sessions = new Map<string, LogSession>();
@@ -146,6 +153,16 @@ export class GitLogPanel {
       openAdjacentDiff: (delta) =>
         GitLogPanel.current ? GitLogPanel.current.openAdjacentDiff(delta) : Promise.resolve(undefined),
     });
+  }
+
+  /** 绑定全局快照内容提供者，防止多仓库切换时 Git Log 打开 diff 读错仓库 */
+  static bindContentProvider(provider: GitContentProvider): void {
+    GitLogPanel.contentProvider = provider;
+  }
+
+  /** 绑定仓库变更回调，使检出/拉取/合并后自动同步刷新左侧 Commit 视图 */
+  static bindCommitViewRefresh(cb: (repoRoot: string) => void): void {
+    GitLogPanel.onDidMutateRepo = cb;
   }
 
   /** 扩展卸载时统一清理，防止 Webview 与 watcher 泄漏 */
@@ -269,6 +286,9 @@ export class GitLogPanel {
       // 详细输出只进输出通道，界面只给一条完成提示
       this.output.appendLine(`$ git ${command}\n${out.slice(-4000)}`);
       void vscode.window.setStatusBarMessage(`git ${command} 完成`, 3000);
+      if (command === 'pull' || command === 'push') {
+        GitLogPanel.onDidMutateRepo?.(this.repoRoot);
+      }
       await this.refresh();
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
@@ -282,34 +302,45 @@ export class GitLogPanel {
     try {
       switch (action) {
         case 'checkout': {
-          // 远程分支要检出成同名本地分支，否则会进入 detached HEAD
+          // 远程分支要检出成同名本地分支，否则会进入 detached HEAD；
+          // 多 remote 存在同名分支时显式指定 --track 避免歧义失败。
           const branches = await listBranches(this.git);
           const ref = branches.find((b) => b.name === branch);
-          const target = ref?.isRemote ? branch.slice(branch.indexOf('/') + 1) : branch;
+          const localName = ref?.isRemote ? branch.slice(branch.indexOf('/') + 1) : branch;
+          const hasLocal = branches.some((b) => !b.isRemote && b.name === localName);
+          const args =
+            ref?.isRemote && !hasLocal
+              ? ['checkout', '-b', localName, '--track', branch]
+              : ['checkout', localName];
           await vscode.window.withProgress(
-            { location: vscode.ProgressLocation.Window, title: `检出 ${target}` },
-            () => this.git.run(['checkout', target]),
+            { location: vscode.ProgressLocation.Window, title: `检出 ${localName}` },
+            () => this.git.run(args),
           );
+          this.currentRef = localName;
           break;
         }
         case 'create': {
           const name = await vscode.window.showInputBox({
             prompt: `从 ${branch} 新建分支`,
             placeHolder: '新分支名',
-            validateInput: (v) => (v.trim() ? undefined : '分支名不能为空'),
+            validateInput: validateBranchName,
           });
           if (!name) return;
-          await this.git.run(['checkout', '-b', name.trim(), branch]);
+          const trimmed = name.trim();
+          await this.git.run(['checkout', '-b', trimmed, branch]);
+          this.currentRef = trimmed;
           break;
         }
         case 'rename': {
           const name = await vscode.window.showInputBox({
             prompt: '重命名分支',
             value: branch,
-            validateInput: (v) => (v.trim() ? undefined : '分支名不能为空'),
+            validateInput: validateBranchName,
           });
           if (!name || name.trim() === branch) return;
-          await this.git.run(['branch', '-m', branch, name.trim()]);
+          const trimmed = name.trim();
+          await this.git.run(['branch', '-m', '--', branch, trimmed]);
+          if (this.currentRef === branch) this.currentRef = trimmed;
           break;
         }
         case 'delete': {
@@ -320,7 +351,8 @@ export class GitLogPanel {
           );
           if (ok !== '删除') return;
           // 用 -D：用户已经过二次确认，避免 -d 因未合并而失败造成困惑
-          await this.git.run(['branch', '-D', branch]);
+          await this.git.run(['branch', '-D', '--', branch]);
+          if (this.currentRef === branch) this.currentRef = '';
           break;
         }
         case 'merge': {
@@ -340,7 +372,7 @@ export class GitLogPanel {
           await vscode.window.withProgress(
             { location: vscode.ProgressLocation.Window, title: `合并 ${branch}` },
             // --no-edit 避免在扩展里打开编辑器等待提交信息
-            () => this.git.run(['merge', '--no-edit', branch]),
+            () => this.git.run(['merge', '--no-edit', '--', branch]),
           );
           break;
         }
@@ -371,6 +403,7 @@ export class GitLogPanel {
           break;
         }
       }
+      GitLogPanel.onDidMutateRepo?.(this.repoRoot);
       await this.refresh();
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
@@ -527,7 +560,7 @@ export class GitLogPanel {
       if (this.disposed || token !== this.fileSeq) return;
 
       const files = buildFileTree(changes);
-      // 记录扁平顺序，diff 跨文件更改导航按此深度优先顺序推进
+      // 记录扁平顺序，diff 跨文件更改导航按此深度优先顺序推进；URI 索引在需要同步时按需懒构建
       this.diffState = { hash, parents, files: flattenFiles(files), index: -1 };
 
       this.post({ type: 'files', hash, files, fileCount: changes.length });
@@ -564,6 +597,8 @@ export class GitLogPanel {
   private async openDiffFor(file: string, oldPath?: string): Promise<OpenedDiffInfo | undefined> {
     const state = this.diffState;
     if (!state) return undefined;
+
+    GitLogPanel.contentProvider?.bind(this.git);
 
     const parent = state.parents[0] ?? '';
     const idx = state.files.findIndex((f) => f.path === file);
@@ -623,18 +658,41 @@ export class GitLogPanel {
     };
   }
 
+  /** 懒构建当前提交的 URI 反查索引，确保重复切标签页时 O(1) 命中且未打开 diff 时零开销 */
+  private ensureDiffIndexes(state: DiffSessionState): {
+    tabIndex: Map<string, number>;
+    editorIndex: Map<string, number>;
+  } {
+    if (state.tabIndex && state.editorIndex) {
+      return { tabIndex: state.tabIndex, editorIndex: state.editorIndex };
+    }
+    const tabIndex = new Map<string, number>();
+    const editorIndex = new Map<string, number>();
+    const rightUris: string[] = [];
+    for (let i = 0; i < state.files.length; i++) {
+      const { leftUri, rightUri } = this.diffUrisFor(state, state.files[i]);
+      const leftStr = leftUri.toString();
+      const rightStr = rightUri.toString();
+      tabIndex.set(`${leftStr}\0${rightStr}`, i);
+      if (!editorIndex.has(leftStr)) editorIndex.set(leftStr, i);
+      rightUris.push(rightStr);
+    }
+    for (let i = 0; i < rightUris.length; i++) {
+      editorIndex.set(rightUris[i], i);
+    }
+    state.tabIndex = tabIndex;
+    state.editorIndex = editorIndex;
+    return { tabIndex, editorIndex };
+  }
+
   /** 根据当前活动 Diff 标签页反查本提交对应文件，并同步右下角文件树高亮 */
   private syncDiffFromTab(original: vscode.Uri, modified: vscode.Uri): OpenedDiffInfo | undefined {
     const state = this.diffState;
     if (!state || state.files.length === 0) return undefined;
 
-    const origStr = original.toString();
-    const modStr = modified.toString();
-    const idx = state.files.findIndex((file) => {
-      const uris = this.diffUrisFor(state, file);
-      return uris.leftUri.toString() === origStr && uris.rightUri.toString() === modStr;
-    });
-    if (idx < 0) return undefined;
+    const { tabIndex } = this.ensureDiffIndexes(state);
+    const idx = tabIndex.get(`${original.toString()}\0${modified.toString()}`);
+    if (idx === undefined) return undefined;
 
     if (idx !== state.index) {
       state.index = idx;
@@ -673,13 +731,10 @@ export class GitLogPanel {
     if (!editor || !state || state.files.length === 0) return;
     const uri = editor.document?.uri;
     if (!uri || uri.scheme !== GitContentProvider.scheme) return;
-    const uriStr = uri.toString();
 
-    let idx = state.files.findIndex((f) => this.diffUrisFor(state, f).rightUri.toString() === uriStr);
-    if (idx < 0) {
-      idx = state.files.findIndex((f) => this.diffUrisFor(state, f).leftUri.toString() === uriStr);
-    }
-    if (idx < 0 || idx === state.index) return;
+    const { editorIndex } = this.ensureDiffIndexes(state);
+    const idx = editorIndex.get(uri.toString());
+    if (idx === undefined || idx === state.index) return;
 
     state.index = idx;
     this.post({ type: 'selectFile', hash: state.hash, file: state.files[idx].path });
@@ -694,19 +749,9 @@ export class GitLogPanel {
     // 删除的文件右侧没有内容，用空树做右值，diff 才会显示成「整文件删除」
     const rightRef = file.status === 'D' ? EMPTY_TREE_REF : state.hash;
     return {
-      leftUri: this.buildFileUri(file.oldPath ?? file.path, leftRef),
-      rightUri: this.buildFileUri(file.path, rightRef),
+      leftUri: buildSnapshotUri(file.oldPath ?? file.path, leftRef),
+      rightUri: buildSnapshotUri(file.path, rightRef),
     };
-  }
-
-  /** 构造 git 快照 URI；逐段编码避免路径里的 # ? 空格被 URI 解析破坏 */
-  private buildFileUri(filePath: string, sha: string): vscode.Uri {
-    const encoded = filePath.split('/').map(encodeURIComponent).join('/');
-    return vscode.Uri.from({
-      scheme: GitContentProvider.scheme,
-      path: `/${encoded}`,
-      query: `sha=${sha}`,
-    });
   }
 
   /** 手动或自动刷新；rebase/amend 会改写历史，因此清空所有分页缓存 */
@@ -718,19 +763,23 @@ export class GitLogPanel {
 
   /**
    * 监听 refs 变化触发刷新。
-   * 只监听 .git 下体积很小、变化频率低的元数据，不监听 objects，
-   * 避免大仓库下 watcher 自身成为 CPU 热点。
+   * 使用实际 git dir（兼容 worktree 与 submodule），只监听体积很小的元数据，
+   * 不监听 objects，避免大仓库下 watcher 自身成为 CPU 热点。
    */
   private setupWatcher(): void {
-    const watcher = vscode.workspace.createFileSystemWatcher(
-      new vscode.RelativePattern(this.repoRoot, '.git/{HEAD,packed-refs,refs/**}'),
-    );
+    void resolveGitDir(this.git).then((gitDir) => {
+      if (this.disposed) return;
+      const base = gitDir || path.join(this.repoRoot, '.git');
+      const watcher = vscode.workspace.createFileSystemWatcher(
+        new vscode.RelativePattern(base, '{HEAD,packed-refs,refs/**}'),
+      );
 
-    const schedule = (): void => this.scheduleRefresh();
-    watcher.onDidChange(schedule, null, this.disposables);
-    watcher.onDidCreate(schedule, null, this.disposables);
-    watcher.onDidDelete(schedule, null, this.disposables);
-    this.disposables.push(watcher);
+      const schedule = (): void => this.scheduleRefresh();
+      watcher.onDidChange(schedule, null, this.disposables);
+      watcher.onDidCreate(schedule, null, this.disposables);
+      watcher.onDidDelete(schedule, null, this.disposables);
+      this.disposables.push(watcher);
+    });
   }
 
   /** 600ms 防抖；面板不可见时完全跳过，保证空闲 CPU 占用接近 0 */
@@ -768,6 +817,15 @@ export class GitLogPanel {
     this.sessions.clear();
     this.diffState = null;
   }
+}
+
+/** 校验用户输入的分支名，拒绝空串、空白符以及会被 git 误解析为选项的前导 `-` */
+function validateBranchName(value: string): string | undefined {
+  const trimmed = value.trim();
+  if (!trimmed) return '分支名不能为空';
+  if (trimmed.startsWith('-')) return '分支名不能以 - 开头';
+  if (/\s/.test(trimmed)) return '分支名不能包含空白字符';
+  return undefined;
 }
 
 /** 把文件树扁平化，得到与界面展示一致的深度优先文件顺序 */

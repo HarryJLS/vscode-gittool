@@ -1,13 +1,9 @@
+import * as crypto from 'crypto';
 import * as vscode from 'vscode';
 
-/** 生成一次性 nonce，供 CSP 放行唯一的脚本标签 */
+/** 生成密码学安全的一次性 nonce，供 CSP 放行唯一的脚本标签 */
 export function getNonce(): string {
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-  let text = '';
-  for (let i = 0; i < 32; i++) {
-    text += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return text;
+  return crypto.randomBytes(16).toString('base64url');
 }
 
 /**

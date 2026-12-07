@@ -62,6 +62,7 @@ function parseNameStatus(out: string): FileChange[] {
 /** 把扁平变更列表构建成可渲染的目录树 */
 export function buildFileTree(changes: FileChange[]): FileNode[] {
   const root: FileNode = { name: '', path: '', type: 'dir', children: [] };
+  const dirIndex = new Map<FileNode, Map<string, FileNode>>();
 
   for (const change of changes) {
     const parts = change.path.split('/');
@@ -80,11 +81,17 @@ export function buildFileTree(changes: FileChange[]): FileNode[] {
           oldPath: change.oldPath,
         });
       } else {
-        const dirPath = parts.slice(0, i + 1).join('/');
-        let dir = cursor.children!.find((n) => n.type === 'dir' && n.name === name);
+        let subMap = dirIndex.get(cursor);
+        if (!subMap) {
+          subMap = new Map();
+          dirIndex.set(cursor, subMap);
+        }
+        let dir = subMap.get(name);
         if (!dir) {
+          const dirPath = parts.slice(0, i + 1).join('/');
           dir = { name, path: dirPath, type: 'dir', children: [] };
           cursor.children!.push(dir);
+          subMap.set(name, dir);
         }
         cursor = dir;
       }

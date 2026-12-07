@@ -806,8 +806,16 @@ function folderOpenSvg(color: string): string {
   );
 }
 
+/** 按颜色缓存文件夹图标对，避免大文件树渲染时重复拼接相同 SVG 字符串 */
+const FOLDER_ICON_CACHE = new Map<string, { closed: string; open: string }>();
+
 /** 根据目录名返回折叠 / 展开两套图标 */
 export function folderIconPair(name: string): { closed: string; open: string } {
   const color = DIR_COLORS[name.toLowerCase()] ?? DEFAULT_DIR_COLOR;
-  return { closed: folderClosedSvg(color), open: folderOpenSvg(color) };
+  let pair = FOLDER_ICON_CACHE.get(color);
+  if (!pair) {
+    pair = { closed: folderClosedSvg(color), open: folderOpenSvg(color) };
+    FOLDER_ICON_CACHE.set(color, pair);
+  }
+  return pair;
 }

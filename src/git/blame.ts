@@ -12,16 +12,26 @@ export interface BlameLine {
   uncommitted: boolean;
 }
 
+const BLAME_HEADER_RE = /^([\da-f]{40,64}) \d+ (\d+)(?: \d+)?$/;
+const ALL_ZEROS_RE = /^0+$/;
+
 /** line-porcelain 每行带完整元数据，不依赖作者名、文件名或代码内容的分隔符。 */
 export function parseBlame(stdout: string): BlameLine[] {
   const result: BlameLine[] = [];
   let entry: BlameLine | undefined;
-  for (const text of stdout.split('\n')) {
-    const header = /^([\da-f]{40,64}) \d+ (\d+)(?: \d+)?$/.exec(text);
+  for (const raw of stdout.split('\n')) {
+    // 代码行以 \t 开头，直接结束当前条目（不剥离代码本身内容）
+    if (entry && raw.startsWith('\t')) {
+      result.push(entry);
+      entry = undefined;
+      continue;
+    }
+    const text = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    const header = BLAME_HEADER_RE.exec(text);
     if (header) {
       entry = {
         hash: header[1], line: Number(header[2]) - 1,
-        author: '', date: '', summary: '', filename: '', uncommitted: /^0+$/.test(header[1]),
+        author: '', date: '', summary: '', filename: '', uncommitted: ALL_ZEROS_RE.test(header[1]),
       };
     } else if (entry) {
       if (text.startsWith('author ')) entry.author = text.slice(7);
@@ -30,10 +40,6 @@ export function parseBlame(stdout: string): BlameLine[] {
         entry.date = Number.isNaN(date.getTime()) ? '' : date.toISOString().slice(0, 10);
       } else if (text.startsWith('summary ')) entry.summary = text.slice(8);
       else if (text.startsWith('filename ')) entry.filename = decodeGitPath(text.slice(9));
-      else if (text.startsWith('\t')) {
-        result.push(entry);
-        entry = undefined;
-      }
     }
   }
   return result;
@@ -58,8 +64,17 @@ function decodeGitPath(value: string): string {
   return Buffer.concat(parts).toString('utf8');
 }
 
+/** 零分配统计行数，避免对大文件 split('\n') 创建大数组 */
+function countLines(text: string): number {
+  let lines = 1;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) lines++;
+  }
+  return lines;
+}
+
 export async function blameFile(git: IGitService, file: string, contents: string): Promise<BlameLine[]> {
-  if (Buffer.byteLength(contents, 'utf8') > 1_500_000 || contents.split('\n').length > 20_000) {
+  if (Buffer.byteLength(contents, 'utf8') > 1_500_000 || countLines(contents) > 20_000) {
     throw new Error('文件超过 1.5 MB 或 20000 行，已跳过 Git Blame 以节省内存。');
   }
   // -- 防止以 - 开头的文件名被当作选项；stdin 避免写临时文件。

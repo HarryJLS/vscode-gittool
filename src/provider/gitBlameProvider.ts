@@ -8,12 +8,14 @@ interface BlameSession {
   document: vscode.TextDocument;
   git?: GitCliService;
   lines: BlameLine[];
+  byLine?: Map<number, BlameLine>;
+  decorationCache?: Map<number, vscode.DecorationOptions>;
   dateColors: Map<string, BlameDateColor>;
   version: number;
   request: number;
   columnWidth: number;
   timer?: ReturnType<typeof setTimeout>;
-  watcher?: vscode.FileSystemWatcher;
+  watcherDisposables?: vscode.Disposable[];
 }
 
 /** 仅对用户主动开启的文件读取 blame；关闭文件即释放缓存。 */
@@ -53,9 +55,8 @@ export class GitBlameProvider implements vscode.Disposable {
         if (session) this.decorate(e.textEditor, session);
       }),
       vscode.window.onDidChangeTextEditorSelection((e) => {
-        const session = this.sessions.get(e.textEditor.document.uri.toString());
-        if (session) this.decorate(e.textEditor, session);
         // 行首注释是 VS Code 的 before decoration，点击会映射到该行第 0 列。
+        // 注意：blame 装饰不依赖光标位置，无需在每次移动光标时重绘全部可见行。
         const selection = e.selections[0];
         if (e.kind === vscode.TextEditorSelectionChangeKind.Mouse && e.selections.length === 1
           && selection.isEmpty && selection.active.character === 0) {
@@ -118,15 +119,20 @@ export class GitBlameProvider implements vscode.Disposable {
         const watcher = vscode.workspace.createFileSystemWatcher(
           new vscode.RelativePattern(gitDir, '{HEAD,index,packed-refs,refs/**}'),
         );
-        session.watcher = watcher;
-        watcher.onDidChange(() => this.schedule(session));
-        watcher.onDidCreate(() => this.schedule(session));
-        watcher.onDidDelete(() => this.schedule(session));
+        const onRepoChange = (): void => this.schedule(session);
+        session.watcherDisposables = [
+          watcher,
+          watcher.onDidChange(onRepoChange),
+          watcher.onDidCreate(onRepoChange),
+          watcher.onDidDelete(onRepoChange),
+        ];
       }
       const file = path.relative(git.root, session.document.uri.fsPath).split(path.sep).join('/');
       const lines = await blameFile(git, file, contents);
       if (!this.isCurrent(session) || token !== session.request || version !== session.document.version) return;
       session.lines = lines;
+      session.byLine = new Map(lines.map((entry) => [entry.line, entry]));
+      session.decorationCache = new Map();
       session.columnWidth = blameColumnWidth(lines);
       session.dateColors = blameDateColors(lines);
       session.version = version;
@@ -147,6 +153,8 @@ export class GitBlameProvider implements vscode.Disposable {
     session.request++;
     session.version = -1;
     session.lines = [];
+    session.byLine = undefined;
+    session.decorationCache = undefined;
     session.dateColors.clear();
     this.decorateVisible(session);
     if (session.timer) clearTimeout(session.timer);
@@ -160,6 +168,13 @@ export class GitBlameProvider implements vscode.Disposable {
     for (const editor of vscode.window.visibleTextEditors) {
       if (editor.document === session.document) this.decorate(editor, session);
     }
+  }
+
+  private getLineMap(session: BlameSession): Map<number, BlameLine> {
+    if (!session.byLine) {
+      session.byLine = new Map(session.lines.map((entry) => [entry.line, entry]));
+    }
+    return session.byLine;
   }
 
   private decorate(editor: vscode.TextEditor, session: BlameSession): void {
@@ -176,31 +191,50 @@ export class GitBlameProvider implements vscode.Disposable {
         }
       }
     }
-    for (const line of session.lines) {
-      if (line.line >= session.document.lineCount || !editor.visibleRanges.some(
-        (range) => line.line >= range.start.line && line.line <= range.end.line,
-      )) continue;
-      const hover = new vscode.MarkdownString();
-      if (line.uncommitted) {
-        hover.appendText('此行包含尚未提交的修改，没有可跳转的提交记录。');
-      } else {
-        hover.appendText(`${line.author} · ${line.date}\n${line.hash}\n${line.summary}\n\n`);
-        const args = encodeURIComponent(JSON.stringify([session.document.uri.toString(), line.line]));
-        hover.appendMarkdown(`[在 Git Log 中查看此提交](command:gitJetLog.showBlameCommit?${args})`);
-        hover.isTrusted = { enabledCommands: ['gitJetLog.showBlameCommit'] };
+    if (session.lines.length) {
+      const byLine = this.getLineMap(session);
+      const cache = (session.decorationCache ??= new Map());
+      const docUriStr = session.document.uri.toString();
+      const maxLine = session.document.lineCount - 1;
+      const seen = new Set<number>();
+
+      // 只按可见行范围 O(V) 索引，避免大文件滚动时全量遍历 20,000 行并重复构建 MarkdownString
+      for (const visible of editor.visibleRanges) {
+        const end = Math.min(visible.end.line, maxLine);
+        for (let lineNum = visible.start.line; lineNum <= end; lineNum++) {
+          if (seen.has(lineNum)) continue;
+          seen.add(lineNum);
+
+          let option = cache.get(lineNum);
+          if (!option) {
+            const line = byLine.get(lineNum);
+            if (!line) continue;
+            const hover = new vscode.MarkdownString();
+            if (line.uncommitted) {
+              hover.appendText('此行包含尚未提交的修改，没有可跳转的提交记录。');
+            } else {
+              hover.appendText(`${line.author} · ${line.date}\n${line.hash}\n${line.summary}\n\n`);
+              const args = encodeURIComponent(JSON.stringify([docUriStr, line.line]));
+              hover.appendMarkdown(`[在 Git Log 中查看此提交](command:gitJetLog.showBlameCommit?${args})`);
+              hover.isTrusted = { enabledCommands: ['gitJetLog.showBlameCommit'] };
+            }
+            const tint = line.uncommitted ? undefined : session.dateColors.get(line.date);
+            option = {
+              range: new vscode.Range(line.line, 0, line.line, 0),
+              hoverMessage: hover,
+              renderOptions: {
+                before: { contentText: blameLabel(line), width: columnWidth },
+                dark: { before: { backgroundColor: tint?.dark
+                  ?? new vscode.ThemeColor('editorGutter.background') } },
+                light: { before: { backgroundColor: tint?.light
+                  ?? new vscode.ThemeColor('editorGutter.background') } },
+              },
+            };
+            cache.set(lineNum, option);
+          }
+          annotations.push(option);
+        }
       }
-      const tint = line.uncommitted ? undefined : session.dateColors.get(line.date);
-      annotations.push({
-        range: new vscode.Range(line.line, 0, line.line, 0),
-        hoverMessage: hover,
-        renderOptions: {
-          before: { contentText: blameLabel(line), width: columnWidth },
-          dark: { before: { backgroundColor: tint?.dark
-            ?? new vscode.ThemeColor('editorGutter.background') } },
-          light: { before: { backgroundColor: tint?.light
-            ?? new vscode.ThemeColor('editorGutter.background') } },
-        },
-      });
     }
     editor.setDecorations(this.decoration, annotations);
   }
@@ -211,7 +245,9 @@ export class GitBlameProvider implements vscode.Disposable {
     if (!key) return;
     const session = this.sessions.get(key);
     if (!session || session.version !== session.document.version) return;
-    const record = session.lines.find((entry) => entry.line === (typeof line === 'number' ? line : editor?.selection.active.line));
+    const targetLine = typeof line === 'number' ? line : editor?.selection.active.line;
+    if (targetLine === undefined) return;
+    const record = this.getLineMap(session).get(targetLine);
     if (!record || record.uncommitted || !session.git) return;
     try {
       const file = record.filename || path.relative(session.git.root, session.document.uri.fsPath).split(path.sep).join('/');
@@ -229,7 +265,10 @@ export class GitBlameProvider implements vscode.Disposable {
     const session = this.sessions.get(key);
     if (!session) return;
     if (session.timer) clearTimeout(session.timer);
-    session.watcher?.dispose();
+    if (session.watcherDisposables) {
+      for (const d of session.watcherDisposables) d.dispose();
+      session.watcherDisposables = undefined;
+    }
     session.request++;
     this.sessions.delete(key);
     for (const editor of vscode.window.visibleTextEditors) {

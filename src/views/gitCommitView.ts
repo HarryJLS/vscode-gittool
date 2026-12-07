@@ -15,16 +15,21 @@ import {
   addToGitignore,
   commitChanges,
   getCommitMessageHistory,
-  getLastCommit,
-  getRepoSummary,
-  getWorkingStatus,
+  getCommitSnapshot,
+  resolveGitDir,
   rollbackFiles,
   stashFiles,
 } from '../git/commit';
 import { GitCliService, type IGitService } from '../git/gitService';
 import type { DiffNavigator, OpenedDiffInfo } from '../provider/diffNavigator';
-import { EMPTY_TREE_REF, GitContentProvider } from '../provider/gitContentProvider';
+import {
+  buildSnapshotUri,
+  EMPTY_TREE_REF,
+  GitContentProvider,
+} from '../provider/gitContentProvider';
 import { buildCommitHtml } from './commitHtml';
+
+export { buildSnapshotUri };
 
 const REFRESH_DEBOUNCE_MS = 500;
 
@@ -42,17 +47,25 @@ export class GitCommitViewProvider implements vscode.WebviewViewProvider, vscode
 
   private view: vscode.WebviewView | undefined;
   private readonly disposables: vscode.Disposable[] = [];
-  private repoWatcher: vscode.FileSystemWatcher | undefined;
+  private viewDisposables: vscode.Disposable[] = [];
+  private repoWatcherDisposables: vscode.Disposable[] = [];
   private refreshTimer: ReturnType<typeof setTimeout> | undefined;
 
   private repos: Array<{ root: string; name: string }> = [];
+  private reposLoaded = false;
   private activeRoot = '';
+  private activeGitDir: string | undefined;
   private git: IGitService | undefined;
   private currentSummary: CommitRepoSummary | null = null;
   private currentChanges: WorkingFileChange[] = [];
+  private orderedChangesCache: WorkingFileChange[] = [];
+  private orderedIndexByPath = new Map<string, number>();
+  private diffTabIndex: Map<string, number> | undefined;
   private lastCommit: LastCommitInfo | null = null;
   private currentDiffPath: string | undefined;
   private refreshSeq = 0;
+  private watcherSeq = 0;
+  private disposed = false;
 
   /** 按仓库保存轻量草稿与勾选覆盖，切换侧边栏或仓库不丢失 */
   private readonly stateByRepo = new Map<string, CommitViewPersistedState>();
@@ -78,6 +91,7 @@ export class GitCommitViewProvider implements vscode.WebviewViewProvider, vscode
   }
 
   resolveWebviewView(webviewView: vscode.WebviewView): void {
+    this.disposeViewListeners();
     this.view = webviewView;
     webviewView.webview.options = {
       enableScripts: true,
@@ -94,7 +108,7 @@ export class GitCommitViewProvider implements vscode.WebviewViewProvider, vscode
         void this.handleMessage(msg);
       },
       null,
-      this.disposables,
+      this.viewDisposables,
     );
 
     webviewView.onDidChangeVisibility(
@@ -104,18 +118,24 @@ export class GitCommitViewProvider implements vscode.WebviewViewProvider, vscode
         }
       },
       null,
-      this.disposables,
+      this.viewDisposables,
     );
 
     webviewView.onDidDispose(
       () => {
         if (this.view === webviewView) {
           this.view = undefined;
+          this.disposeViewListeners();
         }
       },
       null,
-      this.disposables,
+      this.viewDisposables,
     );
+  }
+
+  private disposeViewListeners(): void {
+    for (const d of this.viewDisposables) d.dispose();
+    this.viewDisposables = [];
   }
 
   /** 外部（例如 Git Log 执行检出/拉取/合并）变更仓库后同步刷新 */
@@ -136,6 +156,7 @@ export class GitCommitViewProvider implements vscode.WebviewViewProvider, vscode
       vscode.workspace.onDidRenameFiles(schedule),
       vscode.workspace.onDidChangeWorkspaceFolders(() => {
         this.repos = [];
+        this.reposLoaded = false;
         this.scheduleRefresh();
       }),
     );
@@ -207,6 +228,7 @@ export class GitCommitViewProvider implements vscode.WebviewViewProvider, vscode
         this.currentSummary = null;
         this.currentChanges = [];
         this.lastCommit = null;
+        this.rebuildChangeIndexes();
         this.updateBadge();
         this.post({
           type: 'state',
@@ -219,16 +241,13 @@ export class GitCommitViewProvider implements vscode.WebviewViewProvider, vscode
         return;
       }
 
-      const [summary, changes, lastCommit] = await Promise.all([
-        getRepoSummary(this.git),
-        getWorkingStatus(this.git),
-        getLastCommit(this.git),
-      ]);
+      const { summary, changes, lastCommit } = await getCommitSnapshot(this.git, this.activeGitDir);
       if (token !== this.refreshSeq) return;
 
       this.currentSummary = summary;
       this.currentChanges = changes;
       this.lastCommit = lastCommit;
+      this.rebuildChangeIndexes();
 
       const persisted = this.prunePersistedState(this.activeRoot, changes);
       this.updateBadge();
@@ -253,29 +272,35 @@ export class GitCommitViewProvider implements vscode.WebviewViewProvider, vscode
     const folders = vscode.workspace.workspaceFolders;
     if (!folders || folders.length === 0) {
       this.repos = [];
+      this.reposLoaded = true;
       this.activeRoot = '';
+      this.activeGitDir = undefined;
       this.git = undefined;
       this.disposeRepoWatcher();
       return;
     }
 
-    const found: Array<{ root: string; name: string }> = [];
-    for (const folder of folders) {
-      const root = await this.resolveGitRoot(folder.uri.fsPath);
-      if (root && !found.some((r) => r.root === root)) {
-        found.push({ root, name: path.basename(root) });
+    if (!this.reposLoaded) {
+      const found: Array<{ root: string; name: string }> = [];
+      for (const folder of folders) {
+        const root = await this.resolveGitRoot(folder.uri.fsPath);
+        if (root && !found.some((r) => r.root === root)) {
+          found.push({ root, name: path.basename(root) });
+        }
       }
+      this.repos = found;
+      this.reposLoaded = true;
     }
-    this.repos = found;
 
-    if (found.length === 0) {
+    if (this.repos.length === 0) {
       this.activeRoot = '';
+      this.activeGitDir = undefined;
       this.git = undefined;
       this.disposeRepoWatcher();
       return;
     }
 
-    if (this.activeRoot && found.some((r) => r.root === this.activeRoot)) {
+    if (this.activeRoot && this.repos.some((r) => r.root === this.activeRoot)) {
       if (!this.git) this.bindActiveRepo(this.activeRoot);
       return;
     }
@@ -283,31 +308,42 @@ export class GitCommitViewProvider implements vscode.WebviewViewProvider, vscode
     // 优先绑定当前活跃编辑器所在的仓库
     const activeDocPath = vscode.window.activeTextEditor?.document.uri.fsPath;
     const matched = activeDocPath
-      ? found.find((r) => activeDocPath.startsWith(r.root + path.sep) || activeDocPath === r.root)
+      ? this.repos.find((r) => activeDocPath.startsWith(r.root + path.sep) || activeDocPath === r.root)
       : undefined;
 
-    this.activeRoot = matched?.root ?? found[0].root;
+    this.activeRoot = matched?.root ?? this.repos[0].root;
     this.bindActiveRepo(this.activeRoot);
   }
 
   private bindActiveRepo(repoRoot: string): void {
-    this.git = this.createGitService(repoRoot);
+    const git = this.createGitService(repoRoot);
+    this.git = git;
+    this.activeGitDir = undefined;
     this.disposeRepoWatcher();
 
-    // 只监听 .git 下轻量元数据，避免监听 objects 产生 IO 热点
-    const watcher = vscode.workspace.createFileSystemWatcher(
-      new vscode.RelativePattern(repoRoot, '.git/{HEAD,index,MERGE_HEAD,refs/**}'),
-    );
-    const schedule = (): void => this.scheduleRefresh();
-    watcher.onDidChange(schedule);
-    watcher.onDidCreate(schedule);
-    watcher.onDidDelete(schedule);
-    this.repoWatcher = watcher;
+    const seq = ++this.watcherSeq;
+    // 使用实际 git dir（同时兼容 worktree 与 submodule），只监听轻量元数据
+    void resolveGitDir(git).then((gitDir) => {
+      if (this.disposed || seq !== this.watcherSeq || this.activeRoot !== repoRoot) return;
+      this.activeGitDir = gitDir;
+      const base = gitDir || path.join(repoRoot, '.git');
+      const watcher = vscode.workspace.createFileSystemWatcher(
+        new vscode.RelativePattern(base, '{HEAD,index,MERGE_HEAD,refs/**}'),
+      );
+      const schedule = (): void => this.scheduleRefresh();
+      this.repoWatcherDisposables = [
+        watcher,
+        watcher.onDidChange(schedule),
+        watcher.onDidCreate(schedule),
+        watcher.onDidDelete(schedule),
+      ];
+    });
   }
 
   private disposeRepoWatcher(): void {
-    this.repoWatcher?.dispose();
-    this.repoWatcher = undefined;
+    this.watcherSeq++;
+    for (const d of this.repoWatcherDisposables) d.dispose();
+    this.repoWatcherDisposables = [];
   }
 
   private async resolveGitRoot(cwd: string): Promise<string | undefined> {
@@ -388,8 +424,8 @@ export class GitCommitViewProvider implements vscode.WebviewViewProvider, vscode
       preview: true,
     });
 
-    const ordered = this.orderedChanges();
-    const index = ordered.findIndex((c) => c.path === filePath);
+    const ordered = this.orderedChangesCache;
+    const index = this.orderedIndexByPath.get(filePath) ?? -1;
     const info: OpenedDiffInfo = {
       leftUri,
       rightUri,
@@ -424,50 +460,66 @@ export class GitCommitViewProvider implements vscode.WebviewViewProvider, vscode
     return { leftUri, rightUri, isAdded };
   }
 
-  /** 按 Commit 视图展示顺序排列：已跟踪更改在前，未跟踪文件在后 */
-  private orderedChanges(): WorkingFileChange[] {
-    const tracked = this.currentChanges.filter((c) => !c.unversioned);
-    const unversioned = this.currentChanges.filter((c) => c.unversioned);
-    return [...tracked, ...unversioned];
+  /** 按 Commit 视图展示顺序重算缓存：已跟踪更改在前，未跟踪文件在后；Diff Tab 索引按需懒构建 */
+  private rebuildChangeIndexes(): void {
+    const tracked: WorkingFileChange[] = [];
+    const unversioned: WorkingFileChange[] = [];
+    for (const c of this.currentChanges) {
+      if (c.unversioned) unversioned.push(c);
+      else tracked.push(c);
+    }
+    const ordered = [...tracked, ...unversioned];
+    this.orderedChangesCache = ordered;
+    this.orderedIndexByPath.clear();
+    this.diffTabIndex = undefined;
+    for (let i = 0; i < ordered.length; i++) {
+      this.orderedIndexByPath.set(ordered[i].path, i);
+    }
+  }
+
+  private ensureDiffTabIndex(): Map<string, number> {
+    if (this.diffTabIndex) return this.diffTabIndex;
+    const index = new Map<string, number>();
+    if (this.activeRoot) {
+      for (let i = 0; i < this.orderedChangesCache.length; i++) {
+        const item = this.orderedChangesCache[i];
+        const { leftUri, rightUri } = this.buildDiffUris(item.path, item.oldPath, item.status, item.unversioned);
+        index.set(`${leftUri.toString()}\0${rightUri.toString()}`, i);
+      }
+    }
+    this.diffTabIndex = index;
+    return index;
   }
 
   private getCurrentDiffInfo(): OpenedDiffInfo | undefined {
     if (!this.activeRoot || !this.currentDiffPath) return undefined;
-    const ordered = this.orderedChanges();
-    const idx = ordered.findIndex((c) => c.path === this.currentDiffPath);
-    if (idx < 0) return undefined;
+    const ordered = this.orderedChangesCache;
+    const idx = this.orderedIndexByPath.get(this.currentDiffPath);
+    if (idx === undefined) return undefined;
     const item = ordered[idx];
     const { leftUri, rightUri } = this.buildDiffUris(item.path, item.oldPath, item.status, item.unversioned);
     return { leftUri, rightUri, filePath: item.path, index: idx, total: ordered.length };
   }
 
   private syncDiffFromTab(original: vscode.Uri, modified: vscode.Uri): OpenedDiffInfo | undefined {
-    if (!this.activeRoot) return undefined;
-    const ordered = this.orderedChanges();
-    if (ordered.length === 0) return undefined;
-    const origStr = original.toString();
-    const modStr = modified.toString();
+    if (!this.activeRoot || this.orderedChangesCache.length === 0) return undefined;
+    const idx = this.ensureDiffTabIndex().get(`${original.toString()}\0${modified.toString()}`);
+    if (idx === undefined) return undefined;
 
-    const idx = ordered.findIndex((item) => {
-      const uris = this.buildDiffUris(item.path, item.oldPath, item.status, item.unversioned);
-      return uris.leftUri.toString() === origStr && uris.rightUri.toString() === modStr;
-    });
-    if (idx < 0) return undefined;
-
-    const item = ordered[idx];
+    const item = this.orderedChangesCache[idx];
     if (this.currentDiffPath !== item.path) {
       this.currentDiffPath = item.path;
       this.post({ type: 'selectFile', file: item.path });
     }
     const { leftUri, rightUri } = this.buildDiffUris(item.path, item.oldPath, item.status, item.unversioned);
-    return { leftUri, rightUri, filePath: item.path, index: idx, total: ordered.length };
+    return { leftUri, rightUri, filePath: item.path, index: idx, total: this.orderedChangesCache.length };
   }
 
   private async openAdjacentDiff(delta: -1 | 1): Promise<OpenedDiffInfo | undefined> {
-    const ordered = this.orderedChanges();
+    const ordered = this.orderedChangesCache;
     if (ordered.length === 0) return undefined;
     const currentIdx = this.currentDiffPath
-      ? ordered.findIndex((c) => c.path === this.currentDiffPath)
+      ? (this.orderedIndexByPath.get(this.currentDiffPath) ?? -1)
       : -1;
     const nextIdx =
       currentIdx < 0
@@ -723,23 +775,15 @@ export class GitCommitViewProvider implements vscode.WebviewViewProvider, vscode
   }
 
   dispose(): void {
+    this.disposed = true;
     if (this.refreshTimer) {
       clearTimeout(this.refreshTimer);
       this.refreshTimer = undefined;
     }
     this.disposeRepoWatcher();
+    this.disposeViewListeners();
     for (const d of this.disposables) d.dispose();
     this.disposables.length = 0;
     this.view = undefined;
   }
-}
-
-/** 构造 git-jetlog 快照 URI，与 GitLogPanel 保持一致的路径编码 */
-export function buildSnapshotUri(filePath: string, sha: string): vscode.Uri {
-  const encoded = filePath.split('/').map(encodeURIComponent).join('/');
-  return vscode.Uri.from({
-    scheme: GitContentProvider.scheme,
-    path: `/${encoded}`,
-    query: `sha=${sha}`,
-  });
 }

@@ -38,6 +38,13 @@ export function blameLabel(line: BlameLine): string {
 
 /** 使用与姓名截断一致的字符宽度，整份文件共用列宽，滚动时不会跳动。 */
 export function blameColumnWidth(lines: BlameLine[]): number {
-  return Math.max(1, ...lines.map((line) => [...blameLabel(line)]
-    .reduce((width, character) => width + (character.codePointAt(0)! >= 0x2e80 ? 2 : 1), 0)));
+  let maxWidth = 1;
+  for (const line of lines) {
+    let width = 0;
+    for (const character of blameLabel(line)) {
+      width += character.codePointAt(0)! >= 0x2e80 ? 2 : 1;
+    }
+    if (width > maxWidth) maxWidth = width;
+  }
+  return maxWidth;
 }

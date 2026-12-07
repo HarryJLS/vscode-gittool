@@ -8,6 +8,7 @@ import type {
   LastCommitInfo,
   WorkingFileChange,
 } from '../types';
+import { clamp, copyText, esc, escAttr, must } from './domUtils';
 import { fileIcon, folderIconPair } from './icons';
 
 declare function acquireVsCodeApi(): {
@@ -62,6 +63,11 @@ const optClearMsg = must<HTMLInputElement>('opt-clear-msg');
 let repos: Array<{ root: string; name: string }> = [];
 let repo: CommitRepoSummary | null = null;
 let changes: WorkingFileChange[] = [];
+let trackedChanges: WorkingFileChange[] = [];
+let unversionedChanges: WorkingFileChange[] = [];
+let changesByPath = new Map<string, WorkingFileChange>();
+let dirItemsByKey = new Map<string, WorkingFileChange[]>();
+let historyItems: CommitHistoryItem[] = [];
 let lastCommit: LastCommitInfo | null = null;
 let busy = false;
 let selectedFilePath = '';
@@ -69,6 +75,10 @@ let savedDraftBeforeAmend = '';
 let contextMenu: HTMLDivElement | null = null;
 let bannerTimer: ReturnType<typeof setTimeout> | undefined;
 let syncTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** O(1) 勾选集合，与 persisted 数组保持同步，彻底消除大列表下 O(N^2) 线性扫描 */
+let uncheckedSet = new Set<string>();
+let checkedUnversionedSet = new Set<string>();
 
 /** 折叠状态：默认展开 Changes；Unversioned Files 仅在无 tracked changes 时默认展开 */
 const collapsedGroups = new Set<string>(['unversioned']);
@@ -106,20 +116,28 @@ window.addEventListener('message', (ev: MessageEvent) => {
       repos = msg.repos;
       repo = msg.repo;
       changes = msg.changes;
+      trackedChanges = [];
+      unversionedChanges = [];
+      changesByPath = new Map();
+      for (const item of changes) {
+        changesByPath.set(item.path, item);
+        if (item.unversioned) unversionedChanges.push(item);
+        else trackedChanges.push(item);
+      }
       lastCommit = msg.lastCommit;
       persisted = { ...msg.persisted };
+      uncheckedSet = new Set(persisted.uncheckedChanges);
+      checkedUnversionedSet = new Set(persisted.checkedUnversioned);
 
       // 首次加载时如果 Changes 为空但有未跟踪文件，自动展开 Unversioned Files 方便直接勾选
       if (!hasReceivedInitialState) {
         hasReceivedInitialState = true;
-        const hasTracked = changes.some((c) => !c.unversioned);
-        const hasUnversioned = changes.some((c) => c.unversioned);
-        if (!hasTracked && hasUnversioned) {
+        if (trackedChanges.length === 0 && unversionedChanges.length > 0) {
           collapsedGroups.delete('unversioned');
         }
       }
 
-      if (selectedFilePath && !changes.some((c) => c.path === selectedFilePath)) {
+      if (selectedFilePath && !changesByPath.has(selectedFilePath)) {
         selectedFilePath = '';
       }
 
@@ -184,28 +202,29 @@ window.addEventListener('message', (ev: MessageEvent) => {
 // ========== 状态同步与勾选计算 ==========
 
 function isChecked(item: WorkingFileChange): boolean {
-  if (item.unversioned) {
-    return persisted.checkedUnversioned.includes(item.path);
-  }
-  return !persisted.uncheckedChanges.includes(item.path);
+  return item.unversioned
+    ? checkedUnversionedSet.has(item.path)
+    : !uncheckedSet.has(item.path);
 }
 
 function setChecked(item: WorkingFileChange, checked: boolean): void {
   if (item.unversioned) {
-    const set = new Set(persisted.checkedUnversioned);
-    if (checked) set.add(item.path);
-    else set.delete(item.path);
-    persisted.checkedUnversioned = Array.from(set);
+    if (checked) checkedUnversionedSet.add(item.path);
+    else checkedUnversionedSet.delete(item.path);
   } else {
-    const set = new Set(persisted.uncheckedChanges);
-    if (checked) set.delete(item.path);
-    else set.add(item.path);
-    persisted.uncheckedChanges = Array.from(set);
+    if (checked) uncheckedSet.delete(item.path);
+    else uncheckedSet.add(item.path);
   }
+}
+
+function flushCheckSetsToPersisted(): void {
+  persisted.uncheckedChanges = Array.from(uncheckedSet);
+  persisted.checkedUnversioned = Array.from(checkedUnversionedSet);
 }
 
 function setManyChecked(items: WorkingFileChange[], checked: boolean): void {
   for (const item of items) setChecked(item, checked);
+  flushCheckSetsToPersisted();
   scheduleSyncState(true);
   renderChangesTree();
   updateActionState();
@@ -221,6 +240,7 @@ function scheduleSyncState(immediate = false): void {
     syncTimer = undefined;
   }
   const send = (): void => {
+    flushCheckSetsToPersisted();
     post({ type: 'syncState', state: { ...persisted } });
   };
   if (immediate) {
@@ -304,6 +324,8 @@ interface FileTreeLeaf {
 }
 
 function renderChangesTree(): void {
+  dirItemsByKey = new Map();
+
   if (!repo) {
     changesPaneEl.innerHTML = `<div class="empty-state">当前工作区未发现 Git 仓库</div>`;
     return;
@@ -317,21 +339,18 @@ function renderChangesTree(): void {
     return;
   }
 
-  const tracked = changes.filter((c) => !c.unversioned);
-  const unversioned = changes.filter((c) => c.unversioned);
-
   let html = '';
-  if (tracked.length > 0) {
-    html += renderGroup('changes', 'Changes', tracked, false);
+  if (trackedChanges.length > 0) {
+    html += renderGroup('changes', 'Changes', trackedChanges, false);
   }
-  if (unversioned.length > 0) {
-    html += renderGroup('unversioned', 'Unversioned Files', unversioned, true);
+  if (unversionedChanges.length > 0) {
+    html += renderGroup('unversioned', 'Unversioned Files', unversionedChanges, true);
   }
 
   changesPaneEl.innerHTML = html;
 
   // HTML 属性无法表达 indeterminate，必须在挂载后设置三态复选框
-  applyTriStateCheckboxes(tracked, unversioned);
+  applyTriStateCheckboxes();
 }
 
 function renderGroup(
@@ -346,7 +365,7 @@ function renderGroup(
     ? ''
     : `<div class="cg-children ${persisted.groupByDirectory ? 'cg-tree-mode' : 'cg-flat-mode'}">${
         persisted.groupByDirectory
-          ? renderDirectoryNodes(buildDirTree(items, groupId), groupId)
+          ? renderDirectoryNodes(buildDirTree(items, groupId), groupId).html
           : items.map((item) => renderFileRow(item, true)).join('')
       }</div>`;
 
@@ -363,6 +382,7 @@ function renderGroup(
 
 function buildDirTree(items: WorkingFileChange[], groupId: string): Array<DirTreeNode | FileTreeLeaf> {
   const root: DirTreeNode = { type: 'dir', name: '', key: groupId, children: [] };
+  const dirIndex = new Map<DirTreeNode, Map<string, DirTreeNode>>();
 
   for (const item of items) {
     const parts = item.path.split('/');
@@ -372,13 +392,17 @@ function buildDirTree(items: WorkingFileChange[], groupId: string): Array<DirTre
       if (i === parts.length - 1) {
         cursor.children.push({ type: 'file', name: part, change: item });
       } else {
-        const key = `${groupId}:${parts.slice(0, i + 1).join('/')}`;
-        let dir = cursor.children.find(
-          (n): n is DirTreeNode => n.type === 'dir' && n.name === part,
-        );
+        let subMap = dirIndex.get(cursor);
+        if (!subMap) {
+          subMap = new Map();
+          dirIndex.set(cursor, subMap);
+        }
+        let dir = subMap.get(part);
         if (!dir) {
+          const key = `${groupId}:${parts.slice(0, i + 1).join('/')}`;
           dir = { type: 'dir', name: part, key, children: [] };
           cursor.children.push(dir);
+          subMap.set(part, dir);
         }
         cursor = dir;
       }
@@ -411,34 +435,52 @@ function sortTreeNodes(
   });
 }
 
+/** 单遍后序遍历：同时构建目录 HTML、统计文件数并缓存每个目录的后代文件列表（O(N)） */
 function renderDirectoryNodes(
   nodes: Array<DirTreeNode | FileTreeLeaf>,
   groupId: string,
-): string {
-  return nodes
-    .map((node) => {
-      if (node.type === 'file') {
-        return renderFileRow(node.change, false);
-      }
-      const collapsed = collapsedDirs.has(node.key);
-      const icons = folderIconPair(node.name.split('/').pop() ?? node.name);
-      const fileCount = countTreeFiles(node);
-      const childrenHtml = collapsed
-        ? ''
-        : `<div class="cg-tree-children">${renderDirectoryNodes(node.children, groupId)}</div>`;
+): { html: string; items: WorkingFileChange[] } {
+  const htmlParts: string[] = [];
+  const collected: WorkingFileChange[] = [];
 
-      return `<div class="cg-dir" data-dir-key="${escAttr(node.key)}">
+  for (const node of nodes) {
+    if (node.type === 'file') {
+      htmlParts.push(renderFileRow(node.change, false));
+      collected.push(node.change);
+      continue;
+    }
+
+    const collapsed = collapsedDirs.has(node.key);
+    const icons = folderIconPair(node.name.split('/').pop() ?? node.name);
+    const sub = collapsed
+      ? { html: '', items: collectTreeFiles(node) }
+      : renderDirectoryNodes(node.children, groupId);
+    dirItemsByKey.set(node.key, sub.items);
+    for (const item of sub.items) collected.push(item);
+
+    const childrenHtml = collapsed ? '' : `<div class="cg-tree-children">${sub.html}</div>`;
+    htmlParts.push(`<div class="cg-dir" data-dir-key="${escAttr(node.key)}">
         <div class="cg-dir-row" data-dir-toggle="${escAttr(node.key)}">
           <span class="cg-twist">${collapsed ? '▸' : '▾'}</span>
           <input type="checkbox" class="cg-chk" data-dir-chk="${escAttr(node.key)}" />
           <span class="cg-icon">${collapsed ? icons.closed : icons.open}</span>
           <span class="cg-name">${esc(node.name)}</span>
-          <span class="cg-count">${fileCount}</span>
+          <span class="cg-count">${sub.items.length}</span>
         </div>
         ${childrenHtml}
-      </div>`;
-    })
-    .join('');
+      </div>`);
+  }
+
+  return { html: htmlParts.join(''), items: collected };
+}
+
+function collectTreeFiles(node: DirTreeNode | FileTreeLeaf, out: WorkingFileChange[] = []): WorkingFileChange[] {
+  if (node.type === 'file') {
+    out.push(node.change);
+    return out;
+  }
+  for (const child of node.children) collectTreeFiles(child, out);
+  return out;
 }
 
 function renderFileRow(item: WorkingFileChange, showDirPath: boolean): string {
@@ -468,23 +510,20 @@ function renderFileRow(item: WorkingFileChange, showDirPath: boolean): string {
   </div>`;
 }
 
-function applyTriStateCheckboxes(
-  tracked: WorkingFileChange[],
-  unversioned: WorkingFileChange[],
-): void {
+function applyTriStateCheckboxes(): void {
   applyTriStateToInput(
     changesPaneEl.querySelector<HTMLInputElement>('[data-group-chk="changes"]'),
-    tracked,
+    trackedChanges,
   );
   applyTriStateToInput(
     changesPaneEl.querySelector<HTMLInputElement>('[data-group-chk="unversioned"]'),
-    unversioned,
+    unversionedChanges,
   );
 
   if (persisted.groupByDirectory) {
     changesPaneEl.querySelectorAll<HTMLInputElement>('[data-dir-chk]').forEach((input) => {
       const key = input.dataset.dirChk ?? '';
-      const items = itemsForDirKey(key);
+      const items = dirItemsByKey.get(key) ?? [];
       applyTriStateToInput(input, items);
     });
   }
@@ -492,25 +531,12 @@ function applyTriStateCheckboxes(
 
 function applyTriStateToInput(input: HTMLInputElement | null, items: WorkingFileChange[]): void {
   if (!input) return;
-  const checkedCount = items.filter(isChecked).length;
+  let checkedCount = 0;
+  for (const item of items) {
+    if (isChecked(item)) checkedCount++;
+  }
   input.checked = items.length > 0 && checkedCount === items.length;
   input.indeterminate = checkedCount > 0 && checkedCount < items.length;
-}
-
-function itemsForDirKey(key: string): WorkingFileChange[] {
-  const colonIdx = key.indexOf(':');
-  if (colonIdx < 0) return [];
-  const groupId = key.slice(0, colonIdx);
-  const dirPrefix = `${key.slice(colonIdx + 1)}/`;
-  const wantUnversioned = groupId === 'unversioned';
-  return changes.filter(
-    (c) => c.unversioned === wantUnversioned && c.path.startsWith(dirPrefix),
-  );
-}
-
-function countTreeFiles(node: DirTreeNode | FileTreeLeaf): number {
-  if (node.type === 'file') return 1;
-  return node.children.reduce((sum, child) => sum + countTreeFiles(child), 0);
 }
 
 // ========== 底部按钮与提示状态 ==========
@@ -594,7 +620,7 @@ function bindToolbarEvents(): void {
 
   btnDiff.addEventListener('click', () => {
     const target =
-      changes.find((c) => c.path === selectedFilePath) ?? checkedChanges()[0] ?? changes[0];
+      changesByPath.get(selectedFilePath) ?? checkedChanges()[0] ?? changes[0];
     if (target) openFileDiff(target);
   });
 
@@ -625,7 +651,7 @@ function bindToolbarEvents(): void {
     if (rowAct) {
       ev.stopPropagation();
       const filePath = rowAct.dataset.path ?? '';
-      const item = changes.find((c) => c.path === filePath);
+      const item = changesByPath.get(filePath);
       if (!item) return;
       if (rowAct.dataset.rowAct === 'diff') {
         openFileDiff(item);
@@ -642,9 +668,7 @@ function bindToolbarEvents(): void {
     if (groupChk) {
       ev.stopPropagation();
       const groupId = groupChk.dataset.groupChk;
-      const groupItems = changes.filter((c) =>
-        groupId === 'unversioned' ? c.unversioned : !c.unversioned,
-      );
+      const groupItems = groupId === 'unversioned' ? unversionedChanges : trackedChanges;
       const allChecked = groupItems.length > 0 && groupItems.every(isChecked);
       setManyChecked(groupItems, !allChecked);
       return;
@@ -655,7 +679,7 @@ function bindToolbarEvents(): void {
     if (dirChk) {
       ev.stopPropagation();
       const key = dirChk.dataset.dirChk ?? '';
-      const dirItems = itemsForDirKey(key);
+      const dirItems = dirItemsByKey.get(key) ?? [];
       const allChecked = dirItems.length > 0 && dirItems.every(isChecked);
       setManyChecked(dirItems, !allChecked);
       return;
@@ -666,15 +690,12 @@ function bindToolbarEvents(): void {
     if (fileChk) {
       ev.stopPropagation();
       const filePath = fileChk.dataset.fileChk ?? '';
-      const item = changes.find((c) => c.path === filePath);
+      const item = changesByPath.get(filePath);
       if (!item) return;
       setChecked(item, fileChk.checked);
       hideBanner();
       scheduleSyncState(true);
-      applyTriStateCheckboxes(
-        changes.filter((c) => !c.unversioned),
-        changes.filter((c) => c.unversioned),
-      );
+      applyTriStateCheckboxes();
       updateActionState();
       return;
     }
@@ -705,7 +726,7 @@ function bindToolbarEvents(): void {
       selectedFilePath = fileRow.dataset.path;
       highlightSelectedRow();
       updateActionState();
-      const item = changes.find((c) => c.path === selectedFilePath);
+      const item = changesByPath.get(selectedFilePath);
       if (item && persisted.singleClickDiff) {
         openFileDiff(item);
       }
@@ -717,7 +738,7 @@ function bindToolbarEvents(): void {
     if (target.closest('input') || target.closest('button')) return;
     const fileRow = target.closest<HTMLElement>('.cg-file');
     if (!fileRow?.dataset.path) return;
-    const item = changes.find((c) => c.path === fileRow.dataset.path);
+    const item = changesByPath.get(fileRow.dataset.path);
     if (!item) return;
     if (persisted.doubleClickAction === 'source') {
       post({ type: 'openSource', file: item.path });
@@ -731,7 +752,7 @@ function bindToolbarEvents(): void {
     const target = ev.target as HTMLElement;
     const fileRow = target.closest<HTMLElement>('.cg-file');
     if (fileRow?.dataset.path) {
-      const item = changes.find((c) => c.path === fileRow.dataset.path);
+      const item = changesByPath.get(fileRow.dataset.path);
       if (!item) return;
       ev.preventDefault();
       selectedFilePath = item.path;
@@ -758,7 +779,8 @@ function bindCommitEvents(): void {
     persisted.amend = nextAmend;
     if (nextAmend) {
       savedDraftBeforeAmend = commitMsgEl.value;
-      if (lastCommit && (!commitMsgEl.value.trim() || commitMsgEl.value === savedDraftBeforeAmend)) {
+      // 仅在提交框为空时自动填入上次提交说明，避免覆盖用户已输入的草稿
+      if (lastCommit && !commitMsgEl.value.trim()) {
         commitMsgEl.value = lastCommit.message;
         persisted.message = lastCommit.message;
       }
@@ -832,9 +854,19 @@ function openFileDiff(item: WorkingFileChange): void {
 }
 
 function highlightSelectedRow(): void {
-  changesPaneEl.querySelectorAll<HTMLElement>('.cg-file').forEach((el) => {
-    el.classList.toggle('selected', el.dataset.path === selectedFilePath);
-  });
+  const prev = changesPaneEl.querySelector<HTMLElement>('.cg-file.selected');
+  if (prev && prev.dataset.path !== selectedFilePath) {
+    prev.classList.remove('selected');
+  }
+  if (!selectedFilePath) return;
+  const elements = changesPaneEl.querySelectorAll<HTMLElement>('.cg-file');
+  for (let i = 0; i < elements.length; i++) {
+    const el = elements[i];
+    if (el.dataset.path === selectedFilePath) {
+      el.classList.add('selected');
+      break;
+    }
+  }
 }
 
 // ========== 弹层（视图选项 / 提交历史 / 齿轮选项） ==========
@@ -917,6 +949,19 @@ function bindPopoverEvents(): void {
     pop.addEventListener('click', (ev) => ev.stopPropagation());
   });
 
+  // 提交消息历史列表事件委托，避免每次打开弹层重复绑定监听器
+  historyListEl.addEventListener('click', (ev) => {
+    const el = (ev.target as HTMLElement).closest<HTMLElement>('.history-item');
+    if (!el) return;
+    const picked = historyItems[Number(el.dataset.histIdx)];
+    if (!picked) return;
+    commitMsgEl.value = picked.message;
+    persisted.message = picked.message;
+    scheduleSyncState(true);
+    closeAllPopovers();
+    commitMsgEl.focus();
+  });
+
   document.addEventListener('click', () => {
     closeAllPopovers();
     hideContextMenu();
@@ -961,6 +1006,7 @@ function closeAllPopovers(): void {
 }
 
 function renderHistoryList(items: CommitHistoryItem[]): void {
+  historyItems = items;
   if (items.length === 0) {
     historyListEl.innerHTML = `<div class="empty-state" style="padding:10px">暂无提交历史</div>`;
     return;
@@ -974,19 +1020,6 @@ function renderHistoryList(items: CommitHistoryItem[]): void {
       </div>`,
     )
     .join('');
-
-  historyListEl.querySelectorAll<HTMLElement>('.history-item').forEach((el) => {
-    el.addEventListener('click', () => {
-      const idx = Number(el.dataset.histIdx);
-      const picked = items[idx];
-      if (!picked) return;
-      commitMsgEl.value = picked.message;
-      persisted.message = picked.message;
-      scheduleSyncState(true);
-      closeAllPopovers();
-      commitMsgEl.focus();
-    });
-  });
 
   // 内容加载后高度可能变化，重新定位使其贴合按钮上方
   if (!historyPopover.classList.contains('hidden')) {
@@ -1040,7 +1073,7 @@ function showFileContextMenu(x: number, y: number, item: WorkingFileChange): voi
 }
 
 function showGroupContextMenu(x: number, y: number, groupId: 'changes' | 'unversioned'): void {
-  const items = changes.filter((c) => (groupId === 'unversioned' ? c.unversioned : !c.unversioned));
+  const items = groupId === 'unversioned' ? unversionedChanges : trackedChanges;
   const paths = items.map((c) => c.path);
   const entries: CtxMenuEntry[] = [
     { label: 'Check All（全选本组）', onClick: () => setManyChecked(items, true) },
@@ -1143,59 +1176,9 @@ function post(msg: CommitFromWebview): void {
   vscode.postMessage(msg);
 }
 
-function copyText(text: string): void {
-  if (navigator.clipboard?.writeText) {
-    void navigator.clipboard.writeText(text).catch(() => legacyCopy(text));
-    return;
-  }
-  legacyCopy(text);
-}
-
-function legacyCopy(text: string): void {
-  const area = document.createElement('textarea');
-  area.value = text;
-  area.style.position = 'fixed';
-  area.style.opacity = '0';
-  document.body.appendChild(area);
-  area.select();
-  document.execCommand('copy');
-  area.remove();
-}
-
 function fmtShortDate(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   const pad = (n: number): string => String(n).padStart(2, '0');
   return `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-function clamp(v: number, lo: number, hi: number): number {
-  return Math.min(hi, Math.max(lo, v));
-}
-
-function esc(s: string): string {
-  return s.replace(/[&<>"']/g, (ch) => {
-    switch (ch) {
-      case '&':
-        return '&amp;';
-      case '<':
-        return '&lt;';
-      case '>':
-        return '&gt;';
-      case '"':
-        return '&quot;';
-      default:
-        return '&#39;';
-    }
-  });
-}
-
-function escAttr(s: string): string {
-  return esc(s);
-}
-
-function must<T extends HTMLElement>(id: string): T {
-  const el = document.getElementById(id);
-  if (!el) throw new Error(`缺少 DOM 节点: #${id}`);
-  return el as T;
 }

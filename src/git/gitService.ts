@@ -7,11 +7,19 @@ import { spawn } from 'child_process';
  * （百万级 commit 且无 commit-graph），可以把这一层换成 Rust + libgit2 的
  * 原生实现，而面板生命周期、graph 布局、Webview 渲染完全不需要改动。
  */
+/** git.run 的流式安全选项，用于在大文件或二进制预览时提前终止子进程，避免 OOM */
+export interface GitRunOptions {
+  /** 允许的最大 stdout 字节数，超出后立即终止进程并抛出 GitOutputLimitError */
+  maxBytes?: number;
+  /** 为 true 时在 stdout 中检测到 NUL 字节即判定为二进制，立即终止进程并抛出 GitBinaryError */
+  rejectBinary?: boolean;
+}
+
 export interface IGitService {
   /** 仓库工作区根目录 */
   readonly root: string;
   /** 执行 git 命令，返回 stdout 文本；失败抛 GitError */
-  run(args: string[], input?: string): Promise<string>;
+  run(args: string[], input?: string, options?: GitRunOptions): Promise<string>;
 }
 
 /** git 命令执行失败，携带 stderr 便于上层提示用户 */
@@ -22,13 +30,30 @@ export class GitError extends Error {
   }
 }
 
+/** 流式读取中检测到二进制内容（含 NUL 字节）并已提前中止 */
+export class GitBinaryError extends GitError {
+  constructor() {
+    super('检测到二进制内容', -2);
+    this.name = 'GitBinaryError';
+  }
+}
+
+/** 流式读取超过 maxBytes 限制并已提前中止 */
+export class GitOutputLimitError extends GitError {
+  constructor(readonly bytesRead: number, readonly limit: number) {
+    super(`输出超过上限 (${limit} bytes)`, -3);
+    this.name = 'GitOutputLimitError';
+  }
+}
+
 /**
  * 基于 git CLI 的实现。
  *
  * 低资源占用的关键点：
  * 1. 所有命令串行执行，避免并发拉起大量 git 进程拉高 CPU 与内存峰值；
  * 2. GIT_OPTIONAL_LOCKS=0，只读操作不去抢仓库锁，不影响用户正常写操作；
- * 3. 调用方通过 --max-count 分页，单次只产出固定条数，内存可控。
+ * 3. 调用方通过 --max-count 分页，单次只产出固定条数，内存可控；
+ * 4. 大文件/二进制预览通过 maxBytes / rejectBinary 流式早停，绝不把大文件读爆堆内存。
  */
 export class GitCliService implements IGitService {
   /** 串行队列：上一个命令结束后才启动下一个 */
@@ -36,8 +61,8 @@ export class GitCliService implements IGitService {
 
   constructor(readonly root: string) {}
 
-  run(args: string[], input?: string): Promise<string> {
-    const next = this.chain.then(() => this.exec(args, input));
+  run(args: string[], input?: string, options?: GitRunOptions): Promise<string> {
+    const next = this.chain.then(() => this.exec(args, input, options));
     // 吞掉错误，保证单个命令失败不会让后续队列永久卡死
     this.chain = next.then(
       () => undefined,
@@ -46,7 +71,7 @@ export class GitCliService implements IGitService {
     return next;
   }
 
-  private exec(args: string[], input?: string): Promise<string> {
+  private exec(args: string[], input?: string, options?: GitRunOptions): Promise<string> {
     return new Promise((resolve, reject) => {
       const child = spawn(
         'git',
@@ -75,9 +100,29 @@ export class GitCliService implements IGitService {
       );
 
       const out: Buffer[] = [];
+      let totalBytes = 0;
       let err = '';
+      let aborted: GitError | undefined;
+      const maxBytes = options?.maxBytes;
+      const rejectBinary = Boolean(options?.rejectBinary);
 
-      child.stdout.on('data', (chunk: Buffer) => out.push(chunk));
+      child.stdout.on('data', (chunk: Buffer) => {
+        if (aborted) return;
+        if (rejectBinary && chunk.includes(0)) {
+          aborted = new GitBinaryError();
+          out.length = 0;
+          child.kill();
+          return;
+        }
+        totalBytes += chunk.length;
+        if (maxBytes !== undefined && totalBytes > maxBytes) {
+          aborted = new GitOutputLimitError(totalBytes, maxBytes);
+          out.length = 0;
+          child.kill();
+          return;
+        }
+        out.push(chunk);
+      });
       child.stderr.on('data', (chunk: Buffer) => {
         // 限制错误输出长度，避免异常场景下无限增长
         if (err.length < 8192) err += chunk.toString('utf8');
@@ -87,6 +132,10 @@ export class GitCliService implements IGitService {
       child.stdin.on('error', () => undefined);
       child.stdin.end(input);
       child.on('close', (code) => {
+        if (aborted) {
+          reject(aborted);
+          return;
+        }
         if (code === 0) {
           resolve(Buffer.concat(out).toString('utf8'));
         } else {

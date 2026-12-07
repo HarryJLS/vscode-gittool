@@ -3,6 +3,8 @@ import type { IGitService } from './gitService';
 
 const FIELD = '\x1f';
 const RECORD = '\x1e';
+const RE_AHEAD = /ahead (\d+)/;
+const RE_BEHIND = /behind (\d+)/;
 
 /**
  * 一次性读取所有本地与远程分支。
@@ -56,6 +58,6 @@ export async function listBranches(git: IGitService): Promise<BranchRef[]> {
 /** 从 "[ahead 3, behind 1]" 这类串里取出指定方向的计数 */
 function parseTrack(track: string, key: 'ahead' | 'behind'): number {
   if (!track) return 0;
-  const m = new RegExp(`${key} (\\d+)`).exec(track);
+  const m = (key === 'ahead' ? RE_AHEAD : RE_BEHIND).exec(track);
   return m ? Number(m[1]) : 0;
 }

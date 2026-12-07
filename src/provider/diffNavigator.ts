@@ -36,6 +36,9 @@ export interface DiffNavigationSource {
 export class DiffNavigator implements vscode.Disposable {
   private readonly sources = new Map<DiffSourceId, DiffNavigationSource>();
   private readonly disposables: vscode.Disposable[] = [];
+  /** 按文档版本缓存已算好的 Hunks，连续在同文件内按 F7 / 下一个更改时不重复跑 Myers Diff */
+  private readonly hunkCache = new Map<string, DiffHunk[]>();
+  private static readonly HUNK_CACHE_LIMIT = 8;
   private activeSourceId: DiffSourceId | undefined;
   private inDiffContext = false;
 
@@ -133,7 +136,29 @@ export class DiffNavigator implements vscode.Disposable {
         vscode.workspace.openTextDocument(leftUri),
         vscode.workspace.openTextDocument(rightUri),
       ]);
-      return computeDiffHunks(leftDoc.getText(), rightDoc.getText());
+      // 注意：测试 mock 的 TextDocument 可能没有 version 字段，此时直接按实际文本计算避免命中陈旧缓存
+      const hasVersions =
+        typeof leftDoc.version === 'number' && typeof rightDoc.version === 'number';
+      const cacheKey = hasVersions
+        ? `${leftUri.toString()}@${leftDoc.version}|${rightUri.toString()}@${rightDoc.version}`
+        : undefined;
+      if (cacheKey) {
+        const cached = this.hunkCache.get(cacheKey);
+        if (cached) {
+          this.hunkCache.delete(cacheKey);
+          this.hunkCache.set(cacheKey, cached);
+          return cached;
+        }
+      }
+      const hunks = computeDiffHunks(leftDoc.getText(), rightDoc.getText());
+      if (cacheKey) {
+        this.hunkCache.set(cacheKey, hunks);
+        if (this.hunkCache.size > DiffNavigator.HUNK_CACHE_LIMIT) {
+          const oldest = this.hunkCache.keys().next().value;
+          if (oldest !== undefined) this.hunkCache.delete(oldest);
+        }
+      }
+      return hunks;
     } catch {
       return [];
     }
@@ -287,6 +312,7 @@ export class DiffNavigator implements vscode.Disposable {
   dispose(): void {
     for (const d of this.disposables) d.dispose();
     this.disposables.length = 0;
+    this.hunkCache.clear();
     this.sources.clear();
   }
 }
