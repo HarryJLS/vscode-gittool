@@ -41,13 +41,16 @@ export class GitContentProvider implements vscode.TextDocumentContentProvider, v
     const git = this.git;
     if (!git) return '// 尚未绑定仓库';
 
+    const immutableSha = /^[\da-f]{40,64}$/i.test(sha);
     const key = `${sha}:${filePath}`;
-    const cached = this.cache.get(key);
-    if (cached !== undefined) {
-      // 命中后挪到队尾，维持 LRU 顺序
-      this.cache.delete(key);
-      this.cache.set(key, cached);
-      return cached;
+    if (immutableSha) {
+      const cached = this.cache.get(key);
+      if (cached !== undefined) {
+        // 命中后挪到队尾，维持 LRU 顺序
+        this.cache.delete(key);
+        this.cache.set(key, cached);
+        return cached;
+      }
     }
 
     let content: string;
@@ -66,10 +69,12 @@ export class GitContentProvider implements vscode.TextDocumentContentProvider, v
       return `// 文件约 ${Math.round(content.length / 1024)} KB，超过预览上限，已跳过以节省内存`;
     }
 
-    this.cache.set(key, content);
-    if (this.cache.size > GitContentProvider.CACHE_LIMIT) {
-      const oldest = this.cache.keys().next().value;
-      if (oldest !== undefined) this.cache.delete(oldest);
+    if (immutableSha) {
+      this.cache.set(key, content);
+      if (this.cache.size > GitContentProvider.CACHE_LIMIT) {
+        const oldest = this.cache.keys().next().value;
+        if (oldest !== undefined) this.cache.delete(oldest);
+      }
     }
     return content;
   }

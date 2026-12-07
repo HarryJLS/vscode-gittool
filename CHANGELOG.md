@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.4.6]
+
+### 优化
+
+- 全面重构 Git Log 与 Commit 窗口文件图标，按 Go（GoLand）、Java（IntelliJ IDEA）、Rust（RustRover）、Python（PyCharm）、前端（WebStorm）及 Docker / Git / Markdown 等官方风格重绘 16×16 内联矢量图标，并补充常见项目目录语义着色
+- 优化 Commit 窗口文件列表层级缩进与竖向引导线，复刻 IntelliJ IDEA Commit 面板的树形缩进对齐（兼容平铺与按目录分组两种视图及深浅色主题）
+
+## [0.4.5]
+
+### 新增
+
+- 新增「Git Commit」工具窗口，复刻 IntelliJ IDEA Commit 面板：文件列表、勾选即提交、提交说明历史、Amend、Commit and Push
+- 支持按勾选范围提交，未勾选文件保持原状；提交失败自动清理 intent-to-add，不污染暂存区
+- 支持回滚、暂存、加入 .gitignore 等文件操作，双击文件按配置打开 Diff 或源文件
+- Git Commit 与 Git Log 的 Diff 统一跨文件导航：「上一个更改」「下一个更改」在当前文件变更块间跳转，到头后自动切换相邻文件，快捷键 `F7` / `Shift+F7`
+- 提交说明与勾选状态在视图隐藏期间保留，切回即恢复；隐藏时不触发文件监听与 git 调用
+
+### 优化
+
+- 变更文件导航命令更名为「上一个更改（跨文件）」「下一个更改（跨文件）」，Diff 编辑器标题栏双箭头样式更直观
+
 ## [0.4.4]
 
 ### 优化

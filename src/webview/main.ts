@@ -133,6 +133,16 @@ window.addEventListener('message', (ev: MessageEvent) => {
       break;
     }
 
+    case 'selectFile': {
+      if (msg.hash !== selectedHash) break;
+      const changed = selectedFilePath !== msg.file;
+      selectedFilePath = msg.file;
+      if (changed || !fileTreeEl.querySelector('.ft-file.selected')) {
+        highlightSelectedFile();
+      }
+      break;
+    }
+
     case 'loading':
       setStatus(msg.on ? '加载中…' : '');
       break;

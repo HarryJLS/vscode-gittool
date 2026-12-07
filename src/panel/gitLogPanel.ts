@@ -14,6 +14,7 @@ import { buildLogArgs, parseLog } from '../git/logParser';
 import { listBranches } from '../git/branches';
 import { buildFileTree, listChangedFiles } from '../git/fileTree';
 import type { IGitService } from '../git/gitService';
+import type { DiffNavigator, OpenedDiffInfo } from '../provider/diffNavigator';
 import { EMPTY_TREE_REF, GitContentProvider } from '../provider/gitContentProvider';
 import { buildHtml, getNonce } from './html';
 
@@ -23,6 +24,14 @@ interface LogSession {
   loaded: number;
   hasMore: boolean;
   hashes: Set<string>;
+}
+
+/** 当前提交的扁平文件列表与浏览位置，供 diff 跨文件跳转使用 */
+interface DiffSessionState {
+  hash: string;
+  parents: string[];
+  files: FileNode[];
+  index: number;
 }
 
 /**
@@ -36,6 +45,7 @@ interface LogSession {
  */
 export class GitLogPanel {
   private static current: GitLogPanel | undefined;
+  private static navigator: DiffNavigator | undefined;
 
   private readonly disposables: vscode.Disposable[] = [];
   private readonly sessions = new Map<string, LogSession>();
@@ -46,8 +56,8 @@ export class GitLogPanel {
   /** 请求序号：快速切换分支时丢弃过期结果，防止旧响应覆盖新分支 */
   private requestSeq = 0;
   private fileSeq = 0;
-  /** 当前提交的扁平文件列表与浏览位置，供 diff 标题栏的上一个/下一个文件跳转使用 */
-  private diffState: { hash: string; parents: string[]; files: FileNode[]; index: number } | null = null;
+  /** 当前提交的扁平文件列表与浏览位置，供 diff 标题栏和快捷键的跨文件更改跳转使用 */
+  private diffState: DiffSessionState | null = null;
   private loadingMore = false;
   private refreshTimer: ReturnType<typeof setTimeout> | undefined;
   private disposed = false;
@@ -126,9 +136,29 @@ export class GitLogPanel {
     }
   }
 
+  /** 绑定全局跨文件 Diff 导航器，使 Git Log 提交中的 diff 支持「跨文件更改跳转 + 文件树高亮同步」 */
+  static bindNavigator(navigator: DiffNavigator): void {
+    GitLogPanel.navigator = navigator;
+    navigator.registerSource({
+      id: 'log',
+      getCurrentDiff: () => GitLogPanel.current?.getCurrentDiffInfo(),
+      syncFromTab: (original, modified) => GitLogPanel.current?.syncDiffFromTab(original, modified),
+      openAdjacentDiff: (delta) =>
+        GitLogPanel.current ? GitLogPanel.current.openAdjacentDiff(delta) : Promise.resolve(undefined),
+    });
+  }
+
   /** 扩展卸载时统一清理，防止 Webview 与 watcher 泄漏 */
   static disposeAll(): void {
     GitLogPanel.current?.panel.dispose();
+  }
+
+  /** Commit 视图执行提交/回滚/储藏后，若对应仓库的 Git Log 面板正打开则同步刷新 */
+  static refreshIfOpen(repoRoot: string): void {
+    const current = GitLogPanel.current;
+    if (!current || current.disposed) return;
+    if (path.resolve(current.repoRoot) !== path.resolve(repoRoot)) return;
+    void current.refresh();
   }
 
   private registerEvents(): void {
@@ -150,6 +180,16 @@ export class GitLogPanel {
       null,
       this.disposables,
     );
+
+    if (typeof vscode.window.onDidChangeActiveTextEditor === 'function') {
+      vscode.window.onDidChangeActiveTextEditor(
+        (editor) => {
+          this.syncActiveDiffEditor(editor);
+        },
+        null,
+        this.disposables,
+      );
+    }
   }
 
   private async handleMessage(msg: FromWebview): Promise<void> {
@@ -487,7 +527,7 @@ export class GitLogPanel {
       if (this.disposed || token !== this.fileSeq) return;
 
       const files = buildFileTree(changes);
-      // 记录扁平顺序，diff 标题栏的上一个/下一个按钮按这个顺序跳
+      // 记录扁平顺序，diff 跨文件更改导航按此深度优先顺序推进
       this.diffState = { hash, parents, files: flattenFiles(files), index: -1 };
 
       this.post({ type: 'files', hash, files, fileCount: changes.length });
@@ -496,13 +536,13 @@ export class GitLogPanel {
     }
   }
 
-  /** 用 VS Code 原生 diff 视图打开文件对比 */
-  private async openDiff(hash: string, parent: string, file: string, oldPath?: string): Promise<void> {
+  /** 用 VS Code 原生 diff 视图打开文件对比，并默认定位到首处更改 */
+  private async openDiff(hash: string, _parent: string, file: string, oldPath?: string): Promise<void> {
     const state = this.diffState;
     let resolvedOldPath = oldPath;
 
     if (state && state.hash === hash) {
-      // 记录当前位置，让 diff 标题栏的上下按钮知道从哪个文件继续
+      // 记录当前位置，让 diff 跨文件跳转知道从哪个文件继续
       const idx = state.files.findIndex((f) => f.path === file);
       if (idx >= 0) {
         state.index = idx;
@@ -510,31 +550,42 @@ export class GitLogPanel {
       }
     }
 
-    await this.openDiffFor(file, resolvedOldPath);
+    const opened = await this.openDiffFor(file, resolvedOldPath);
+    if (opened && GitLogPanel.navigator) {
+      GitLogPanel.navigator.notifyDiffOpened('log');
+      await GitLogPanel.navigator.revealOpenedDiff(opened, 'first');
+    }
   }
 
   /**
    * 真正打开 diff。
    * 固定放到面板之外的编辑组（上下分屏时就是上方），否则会把 Git Log 面板顶掉。
    */
-  private async openDiffFor(file: string, oldPath?: string): Promise<void> {
+  private async openDiffFor(file: string, oldPath?: string): Promise<OpenedDiffInfo | undefined> {
     const state = this.diffState;
-    if (!state) return;
+    if (!state) return undefined;
 
     const parent = state.parents[0] ?? '';
-    const node = state.files.find((f) => f.path === file);
-    const leftRef = parent || EMPTY_TREE_REF;
-    // 删除的文件右侧没有内容，用空树做右值，diff 才会显示成「整文件删除」
-    const rightRef = node?.status === 'D' ? EMPTY_TREE_REF : state.hash;
-
-    const leftUri = this.buildFileUri(oldPath ?? file, leftRef);
-    const rightUri = this.buildFileUri(file, rightRef);
+    const idx = state.files.findIndex((f) => f.path === file);
+    const node = idx >= 0
+      ? state.files[idx]
+      : { name: path.posix.basename(file), path: file, type: 'file' as const, oldPath };
+    const { leftUri, rightUri } = this.diffUrisFor(state, node);
     const title = `${path.posix.basename(file)} (${(parent || 'empty').slice(0, 7)} ↔ ${state.hash.slice(0, 7)})`;
 
     await vscode.commands.executeCommand('vscode.diff', leftUri, rightUri, title, {
       preview: true,
       viewColumn: this.diffColumn(),
     });
+
+    if (this.disposed || this.diffState !== state) return undefined;
+    return {
+      leftUri,
+      rightUri,
+      filePath: file,
+      index: idx >= 0 ? idx : Math.max(0, state.index),
+      total: state.files.length,
+    };
   }
 
   /** 面板所在列之外的那一列；上下分屏时通常就是上方的编辑区 */
@@ -544,14 +595,66 @@ export class GitLogPanel {
       : vscode.ViewColumn.One;
   }
 
-  /** 供 diff 标题栏按钮调用：在本次提交的文件间前后跳转 */
-  static navigateDiff(delta: number): void {
-    void GitLogPanel.current?.navigateDiff(delta);
+  /** 供 diff 标题栏按钮与快捷键调用：在当前提交内连续浏览更改，越过首尾自动切换相邻文件 */
+  static navigateDiff(delta: number): Promise<void> {
+    const step: -1 | 1 = delta >= 0 ? 1 : -1;
+    if (GitLogPanel.navigator) {
+      return GitLogPanel.navigator.navigate(step, 'log');
+    }
+    return GitLogPanel.current
+      ? GitLogPanel.current.openAdjacentDiff(step).then(() => undefined)
+      : Promise.resolve();
   }
 
-  private async navigateDiff(delta: number): Promise<void> {
+  /** 返回当前提交中正在浏览的 Diff 信息 */
+  private getCurrentDiffInfo(): OpenedDiffInfo | undefined {
     const state = this.diffState;
-    if (!state || state.files.length === 0) return;
+    if (!state || state.files.length === 0 || state.index < 0 || state.index >= state.files.length) {
+      return undefined;
+    }
+    const file = state.files[state.index];
+    const { leftUri, rightUri } = this.diffUrisFor(state, file);
+    return {
+      leftUri,
+      rightUri,
+      filePath: file.path,
+      index: state.index,
+      total: state.files.length,
+    };
+  }
+
+  /** 根据当前活动 Diff 标签页反查本提交对应文件，并同步右下角文件树高亮 */
+  private syncDiffFromTab(original: vscode.Uri, modified: vscode.Uri): OpenedDiffInfo | undefined {
+    const state = this.diffState;
+    if (!state || state.files.length === 0) return undefined;
+
+    const origStr = original.toString();
+    const modStr = modified.toString();
+    const idx = state.files.findIndex((file) => {
+      const uris = this.diffUrisFor(state, file);
+      return uris.leftUri.toString() === origStr && uris.rightUri.toString() === modStr;
+    });
+    if (idx < 0) return undefined;
+
+    if (idx !== state.index) {
+      state.index = idx;
+      this.post({ type: 'selectFile', hash: state.hash, file: state.files[idx].path });
+    }
+    const file = state.files[idx];
+    const { leftUri, rightUri } = this.diffUrisFor(state, file);
+    return {
+      leftUri,
+      rightUri,
+      filePath: file.path,
+      index: idx,
+      total: state.files.length,
+    };
+  }
+
+  /** 切换到本提交中的上一个/下一个变更文件，并同步高亮右下角文件树 */
+  private async openAdjacentDiff(delta: -1 | 1): Promise<OpenedDiffInfo | undefined> {
+    const state = this.diffState;
+    if (!state || state.files.length === 0) return undefined;
 
     const count = state.files.length;
     // 首尾循环，避免到端点后按钮失效
@@ -560,7 +663,40 @@ export class GitLogPanel {
 
     state.index = next;
     const file = state.files[next];
-    await this.openDiffFor(file.path, file.oldPath);
+    this.post({ type: 'selectFile', hash: state.hash, file: file.path });
+    return this.openDiffFor(file.path, file.oldPath);
+  }
+
+  /** 手动切换已打开的同提交 diff 编辑器时，同步右下角文件树高亮与当前索引 */
+  private syncActiveDiffEditor(editor: vscode.TextEditor | undefined): void {
+    const state = this.diffState;
+    if (!editor || !state || state.files.length === 0) return;
+    const uri = editor.document?.uri;
+    if (!uri || uri.scheme !== GitContentProvider.scheme) return;
+    const uriStr = uri.toString();
+
+    let idx = state.files.findIndex((f) => this.diffUrisFor(state, f).rightUri.toString() === uriStr);
+    if (idx < 0) {
+      idx = state.files.findIndex((f) => this.diffUrisFor(state, f).leftUri.toString() === uriStr);
+    }
+    if (idx < 0 || idx === state.index) return;
+
+    state.index = idx;
+    this.post({ type: 'selectFile', hash: state.hash, file: state.files[idx].path });
+  }
+
+  private diffUrisFor(
+    state: DiffSessionState,
+    file: Pick<FileNode, 'path' | 'oldPath' | 'status'>,
+  ): { leftUri: vscode.Uri; rightUri: vscode.Uri } {
+    const parent = state.parents[0] ?? '';
+    const leftRef = parent || EMPTY_TREE_REF;
+    // 删除的文件右侧没有内容，用空树做右值，diff 才会显示成「整文件删除」
+    const rightRef = file.status === 'D' ? EMPTY_TREE_REF : state.hash;
+    return {
+      leftUri: this.buildFileUri(file.oldPath ?? file.path, leftRef),
+      rightUri: this.buildFileUri(file.path, rightRef),
+    };
   }
 
   /** 构造 git 快照 URI；逐段编码避免路径里的 # ? 空格被 URI 解析破坏 */

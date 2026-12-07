@@ -2,7 +2,7 @@
   "name": "git-jetlog",
   "displayName": "Git JetLog",
   "description": "复刻 JetBrains Git Log 的提交图谱查看器，低内存、低 CPU 占用",
-  "version": "0.4.4",
+  "version": "0.4.6",
   "publisher": "jianglusong",
   "author": {
     "name": "jianglusong"
@@ -29,7 +29,9 @@
   "main": "./out/extension.js",
   "activationEvents": [
     "onView:gitJetLog.home",
+    "onView:gitJetLog.commitView",
     "onCommand:gitJetLog.open",
+    "onCommand:gitJetLog.openCommit",
     "onCommand:gitJetLog.diffPrevFile",
     "onCommand:gitJetLog.diffNextFile",
     "workspaceContains:.git",
@@ -45,16 +47,22 @@
         "icon": "$(git-commit)"
       },
       {
-        "command": "gitJetLog.diffPrevFile",
-        "title": "上一个变更文件",
+        "command": "gitJetLog.openCommit",
+        "title": "打开 Git Commit 窗口",
         "category": "Git JetLog",
-        "icon": "$(arrow-up)"
+        "icon": "$(git-commit)"
+      },
+      {
+        "command": "gitJetLog.diffPrevFile",
+        "title": "上一个更改（跨文件）",
+        "category": "Git JetLog",
+        "icon": "$(arrow-circle-up)"
       },
       {
         "command": "gitJetLog.diffNextFile",
-        "title": "下一个变更文件",
+        "title": "下一个更改（跨文件）",
         "category": "Git JetLog",
-        "icon": "$(arrow-down)"
+        "icon": "$(arrow-circle-down)"
       },
       {
         "command": "gitJetLog.toggleBlame",
@@ -75,6 +83,11 @@
           "id": "gitJetLog",
           "title": "Git JetLog",
           "icon": "media/icon.svg"
+        },
+        {
+          "id": "gitJetCommit",
+          "title": "Git Commit",
+          "icon": "media/commit-icon.svg"
         }
       ]
     },
@@ -83,6 +96,13 @@
         {
           "id": "gitJetLog.home",
           "name": "Git Log"
+        }
+      ],
+      "gitJetCommit": [
+        {
+          "id": "gitJetLog.commitView",
+          "type": "webview",
+          "name": "Commit"
         }
       ]
     },
@@ -101,12 +121,12 @@
         },
         {
           "command": "gitJetLog.diffPrevFile",
-          "when": "resourceScheme == git-jetlog",
+          "when": "isInDiffEditor && (gitJetLog.inDiff || resourceScheme == git-jetlog)",
           "group": "navigation@1"
         },
         {
           "command": "gitJetLog.diffNextFile",
-          "when": "resourceScheme == git-jetlog",
+          "when": "isInDiffEditor && (gitJetLog.inDiff || resourceScheme == git-jetlog)",
           "group": "navigation@2"
         },
         {
@@ -140,6 +160,28 @@
         }
       ]
     },
+    "keybindings": [
+      {
+        "command": "gitJetLog.diffNextFile",
+        "key": "alt+f5",
+        "when": "isInDiffEditor && (gitJetLog.inDiff || resourceScheme == git-jetlog)"
+      },
+      {
+        "command": "gitJetLog.diffPrevFile",
+        "key": "shift+alt+f5",
+        "when": "isInDiffEditor && (gitJetLog.inDiff || resourceScheme == git-jetlog)"
+      },
+      {
+        "command": "gitJetLog.diffNextFile",
+        "key": "f7",
+        "when": "isInDiffEditor && (gitJetLog.inDiff || resourceScheme == git-jetlog)"
+      },
+      {
+        "command": "gitJetLog.diffPrevFile",
+        "key": "shift+f7",
+        "when": "isInDiffEditor && (gitJetLog.inDiff || resourceScheme == git-jetlog)"
+      }
+    ],
     "configuration": {
       "title": "Git JetLog",
       "properties": {
@@ -159,6 +201,15 @@
           "type": "boolean",
           "default": true,
           "description": "打开面板时放入下方编辑器组，形成上下分屏，中间分隔条可拖动。关闭则作为普通全屏标签页打开。"
+        },
+        "gitJetLog.commitDoubleClickAction": {
+          "type": "string",
+          "enum": [
+            "diff",
+            "source"
+          ],
+          "default": "diff",
+          "description": "在 Commit 工具窗口中双击文件时的默认动作：打开差异对比（diff）或跳转到源文件（source）。"
         }
       }
     }

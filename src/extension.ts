@@ -1,9 +1,11 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { GitCliService } from './git/gitService';
+import { DiffNavigator } from './provider/diffNavigator';
 import { GitContentProvider } from './provider/gitContentProvider';
 import { GitLogPanel } from './panel/gitLogPanel';
 import { GitLogHomeProvider } from './views/gitLogHomeView';
+import { GitCommitViewProvider } from './views/gitCommitView';
 import { GitBlameProvider } from './provider/gitBlameProvider';
 
 /**
@@ -26,9 +28,33 @@ export function activate(context: vscode.ExtensionContext): void {
     contentProvider,
   );
 
+  // 跨文件 Diff 变更导航器：统一托管 Git Log 与 Git Commit 打开的 Diff
+  const diffNavigator = new DiffNavigator();
+  context.subscriptions.push(diffNavigator);
+  GitLogPanel.bindNavigator(diffNavigator);
+
   // 活动栏入口：图标不能直接绑命令，用一个空 TreeView 承接点击，
   // 视图变为可见时自动拉起编辑器面板，达到「点图标即出面板」的效果
   registerEntryView(context, output);
+
+  // 左侧活动栏「Git Commit」视图：复刻 IntelliJ IDEA Commit 工具窗口，点图标直接展示
+  const commitView = new GitCommitViewProvider(
+    context.extensionUri,
+    contentProvider,
+    output,
+    (repoRoot) => GitLogPanel.refreshIfOpen(repoRoot),
+    undefined,
+    diffNavigator,
+  );
+  context.subscriptions.push(
+    vscode.window.registerWebviewViewProvider(GitCommitViewProvider.viewId, commitView, {
+      webviewOptions: { retainContextWhenHidden: false },
+    }),
+    commitView,
+    vscode.commands.registerCommand('gitJetLog.openCommit', async () => {
+      await vscode.commands.executeCommand(`${GitCommitViewProvider.viewId}.focus`);
+    }),
+  );
 
   context.subscriptions.push(new GitBlameProvider(async (repoRoot, hash, file) => {
     const editor = vscode.window.activeTextEditor;
@@ -44,10 +70,10 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   }, output));
 
-  // diff 标题栏上的上一个/下一个文件
+  // diff 标题栏与快捷键上的上一个/下一个更改（到文件首尾自动跨文件并同步高亮）
   context.subscriptions.push(
-    vscode.commands.registerCommand('gitJetLog.diffPrevFile', () => GitLogPanel.navigateDiff(-1)),
-    vscode.commands.registerCommand('gitJetLog.diffNextFile', () => GitLogPanel.navigateDiff(1)),
+    vscode.commands.registerCommand('gitJetLog.diffPrevFile', () => diffNavigator.navigate(-1)),
+    vscode.commands.registerCommand('gitJetLog.diffNextFile', () => diffNavigator.navigate(1)),
   );
 
   context.subscriptions.push(

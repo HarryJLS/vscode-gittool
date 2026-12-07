@@ -33,6 +33,14 @@ async function main() {
       format: 'iife',
       platform: 'browser',
     }),
+    // 左侧 Commit 工具窗口 Webview 前端
+    esbuild.context({
+      ...shared,
+      entryPoints: ['src/webview/commitMain.ts'],
+      outfile: 'out/webview/commitMain.js',
+      format: 'iife',
+      platform: 'browser',
+    }),
   ]);
 
   if (watch) {
