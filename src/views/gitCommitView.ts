@@ -21,7 +21,13 @@ import {
   stashFiles,
 } from '../git/commit';
 import { GitCliService, type IGitService } from '../git/gitService';
-import type { DiffNavigator, OpenedDiffInfo } from '../provider/diffNavigator';
+import {
+  beginDiffOpen,
+  closeOtherDiffTabs,
+  isLatestDiffOpen,
+  type DiffNavigator,
+  type OpenedDiffInfo,
+} from '../provider/diffNavigator';
 import {
   buildSnapshotUri,
   EMPTY_TREE_REF,
@@ -419,10 +425,14 @@ export class GitCommitViewProvider implements vscode.WebviewViewProvider, vscode
         ? `${baseName} (HEAD ↔ Deleted)`
         : `${baseName} (HEAD ↔ Working Tree)`;
 
+    const openToken = beginDiffOpen();
     this.currentDiffPath = filePath;
     await vscode.commands.executeCommand('vscode.diff', leftUri, rightUri, title, {
       preview: true,
     });
+    if (this.disposed || !isLatestDiffOpen(openToken)) return undefined;
+    await closeOtherDiffTabs(leftUri, rightUri, openToken);
+    if (this.disposed || !isLatestDiffOpen(openToken)) return undefined;
 
     const ordered = this.orderedChangesCache;
     const index = this.orderedIndexByPath.get(filePath) ?? -1;

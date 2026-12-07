@@ -15,7 +15,13 @@ import { listBranches } from '../git/branches';
 import { resolveGitDir } from '../git/commit';
 import { buildFileTree, listChangedFiles } from '../git/fileTree';
 import type { IGitService } from '../git/gitService';
-import type { DiffNavigator, OpenedDiffInfo } from '../provider/diffNavigator';
+import {
+  beginDiffOpen,
+  closeOtherDiffTabs,
+  isLatestDiffOpen,
+  type DiffNavigator,
+  type OpenedDiffInfo,
+} from '../provider/diffNavigator';
 import { buildSnapshotUri, EMPTY_TREE_REF, GitContentProvider } from '../provider/gitContentProvider';
 import { buildHtml, getNonce } from './html';
 
@@ -608,12 +614,16 @@ export class GitLogPanel {
     const { leftUri, rightUri } = this.diffUrisFor(state, node);
     const title = `${path.posix.basename(file)} (${(parent || 'empty').slice(0, 7)} ↔ ${state.hash.slice(0, 7)})`;
 
+    const openToken = beginDiffOpen();
     await vscode.commands.executeCommand('vscode.diff', leftUri, rightUri, title, {
       preview: true,
       viewColumn: this.diffColumn(),
     });
 
-    if (this.disposed || this.diffState !== state) return undefined;
+    if (this.disposed || this.diffState !== state || !isLatestDiffOpen(openToken)) return undefined;
+    await closeOtherDiffTabs(leftUri, rightUri, openToken);
+    if (this.disposed || this.diffState !== state || !isLatestDiffOpen(openToken)) return undefined;
+
     return {
       leftUri,
       rightUri,

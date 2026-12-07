@@ -85,8 +85,10 @@ export class DiffNavigator implements vscode.Disposable {
     }
 
     // 已在文件首/尾修改（或尚未打开 Diff）：切换到相邻文件并定位到首/尾修改
+    const seqBefore = getDiffOpenSeq();
     const next = await source.openAdjacentDiff(delta);
     if (!next) {
+      if (getDiffOpenSeq() !== seqBefore) return;
       await fallbackCompareChange(delta);
       return;
     }
@@ -314,6 +316,78 @@ export class DiffNavigator implements vscode.Disposable {
     this.disposables.length = 0;
     this.hunkCache.clear();
     this.sources.clear();
+  }
+}
+
+let diffOpenSeq = 0;
+
+/** 标记一次新的 Diff 打开请求，返回单调递增序号以防并发旧请求误关新标签页 */
+export function beginDiffOpen(): number {
+  return ++diffOpenSeq;
+}
+
+export function isLatestDiffOpen(token: number): boolean {
+  return token === diffOpenSeq;
+}
+
+export function getDiffOpenSeq(): number {
+  return diffOpenSeq;
+}
+
+/**
+ * 打开新的变更对比页面后，自动关闭之前由本插件打开的其他 Diff 标签页。
+ *
+ * 仅在配置 `gitJetLog.reuseDiffTab` 开启（默认）时生效，且跳过：
+ * - 刚打开的目标 Diff 标签页；
+ * - 用户手动固定（isPinned）的标签页；
+ * - 含有未保存编辑（isDirty）的标签页，避免弹出保存确认框打断浏览；
+ * - 非本插件（不含 git-jetlog scheme）的任何普通代码或内置 Git Diff 标签页。
+ */
+export async function closeOtherDiffTabs(
+  keepLeftUri: vscode.Uri,
+  keepRightUri: vscode.Uri,
+  openToken?: number,
+): Promise<void> {
+  if (openToken !== undefined && !isLatestDiffOpen(openToken)) return;
+
+  const enabled = vscode.workspace
+    ?.getConfiguration?.('gitJetLog')
+    ?.get<boolean>('reuseDiffTab', true);
+  if (enabled === false) return;
+
+  const tabGroups = vscode.window.tabGroups;
+  if (!tabGroups || !Array.isArray(tabGroups.all) || typeof tabGroups.close !== 'function') {
+    return;
+  }
+
+  const keepLeft = keepLeftUri.toString();
+  const keepRight = keepRightUri.toString();
+  let targetTabFound = false;
+  const toClose: vscode.Tab[] = [];
+
+  for (const group of tabGroups.all) {
+    if (!Array.isArray(group.tabs)) continue;
+    for (const tab of group.tabs) {
+      const input = tab.input as { original?: vscode.Uri; modified?: vscode.Uri } | undefined;
+      if (!input?.original || !input?.modified) continue;
+      if (!isOurDiffTab({ original: input.original, modified: input.modified })) continue;
+
+      if (input.original.toString() === keepLeft && input.modified.toString() === keepRight) {
+        targetTabFound = true;
+        continue;
+      }
+
+      if (tab.isPinned || tab.isDirty) continue;
+      toClose.push(tab);
+    }
+  }
+
+  if (!targetTabFound || toClose.length === 0) return;
+
+  try {
+    await tabGroups.close(toClose, true);
+  } catch {
+    // 标签页可能在关闭前已被用户手动关闭，忽略即可
   }
 }
 

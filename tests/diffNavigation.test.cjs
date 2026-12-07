@@ -300,3 +300,221 @@ test('GitLogPanel + DiffNavigator advances across hunks, switches to next/prev f
   navigator.dispose();
   GitLogPanel.disposeAll();
 });
+
+test('closeOtherDiffTabs closes previous git-jetlog diff tabs while preserving pinned, dirty, unrelated, and target tabs', async () => {
+  const closedCalls = [];
+  let reuseDiffTab = true;
+
+  const oldLogTab = {
+    label: 'index.ts (cab680a ↔ 1c57ec8)',
+    isPinned: false,
+    isDirty: false,
+    input: {
+      original: makeUri({ scheme: 'git-jetlog', path: '/index.ts', query: 'sha=cab680a' }),
+      modified: makeUri({ scheme: 'git-jetlog', path: '/index.ts', query: 'sha=1c57ec8' }),
+    },
+  };
+  const newLogTab = {
+    label: 'store.ts (cab680a ↔ 1c57ec8)',
+    isPinned: false,
+    isDirty: false,
+    input: {
+      original: makeUri({ scheme: 'git-jetlog', path: '/store.ts', query: 'sha=cab680a' }),
+      modified: makeUri({ scheme: 'git-jetlog', path: '/store.ts', query: 'sha=1c57ec8' }),
+    },
+  };
+  const pinnedDiffTab = {
+    label: 'pinned.ts',
+    isPinned: true,
+    isDirty: false,
+    input: {
+      original: makeUri({ scheme: 'git-jetlog', path: '/pinned.ts', query: 'sha=cab680a' }),
+      modified: makeUri({ scheme: 'git-jetlog', path: '/pinned.ts', query: 'sha=1c57ec8' }),
+    },
+  };
+  const dirtyCommitDiffTab = {
+    label: 'dirty.ts (HEAD ↔ Working Tree)',
+    isPinned: false,
+    isDirty: true,
+    input: {
+      original: makeUri({ scheme: 'git-jetlog', path: '/dirty.ts', query: 'sha=cab680a' }),
+      modified: makeUri({ scheme: 'file', path: '/repo/dirty.ts' }),
+    },
+  };
+  const cleanCommitDiffTab = {
+    label: 'clean.ts (HEAD ↔ Working Tree)',
+    isPinned: false,
+    isDirty: false,
+    input: {
+      original: makeUri({ scheme: 'git-jetlog', path: '/clean.ts', query: 'sha=cab680a' }),
+      modified: makeUri({ scheme: 'file', path: '/repo/clean.ts' }),
+    },
+  };
+  const builtinGitDiffTab = {
+    label: 'builtin.ts',
+    isPinned: false,
+    isDirty: false,
+    input: {
+      original: makeUri({ scheme: 'git', path: '/repo/builtin.ts' }),
+      modified: makeUri({ scheme: 'file', path: '/repo/builtin.ts' }),
+    },
+  };
+  const normalFileTab = {
+    label: 'app.ts',
+    isPinned: false,
+    isDirty: false,
+    input: { uri: makeUri({ scheme: 'file', path: '/repo/app.ts' }) },
+  };
+
+  let tabsGroup1 = [
+    oldLogTab,
+    newLogTab,
+    pinnedDiffTab,
+    dirtyCommitDiffTab,
+    cleanCommitDiffTab,
+    builtinGitDiffTab,
+    normalFileTab,
+  ];
+
+  const vscode = {
+    workspace: {
+      getConfiguration: () => ({
+        get: (key, def) => (key === 'reuseDiffTab' ? reuseDiffTab : def),
+      }),
+    },
+    window: {
+      tabGroups: {
+        get all() {
+          return [{ tabs: tabsGroup1, activeTab: newLogTab }];
+        },
+        close: async (tabs, preserveFocus) => {
+          closedCalls.push({ tabs: [...tabs], preserveFocus });
+          const toRemove = new Set(tabs);
+          tabsGroup1 = tabsGroup1.filter((t) => !toRemove.has(t));
+          return true;
+        },
+      },
+    },
+  };
+
+  const { beginDiffOpen, closeOtherDiffTabs } = loadSource('src/provider/diffNavigator.ts', vscode);
+
+  // 1. 配置关闭时不关闭旧标签
+  reuseDiffTab = false;
+  const t0 = beginDiffOpen();
+  await closeOtherDiffTabs(newLogTab.input.original, newLogTab.input.modified, t0);
+  assert.equal(closedCalls.length, 0);
+
+  // 2. 过期并发请求不关闭新标签
+  reuseDiffTab = true;
+  const staleToken = beginDiffOpen();
+  const latestToken = beginDiffOpen();
+  await closeOtherDiffTabs(oldLogTab.input.original, oldLogTab.input.modified, staleToken);
+  assert.equal(closedCalls.length, 0);
+
+  // 3. 最新请求仅关闭未固定、未脏的旧 git-jetlog Diff 标签页，并保持 preserveFocus=true
+  await closeOtherDiffTabs(newLogTab.input.original, newLogTab.input.modified, latestToken);
+  assert.equal(closedCalls.length, 1);
+  assert.equal(closedCalls[0].preserveFocus, true);
+  assert.deepEqual(
+    closedCalls[0].tabs.map((t) => t.label),
+    [oldLogTab.label, cleanCommitDiffTab.label],
+  );
+  assert.deepEqual(
+    tabsGroup1.map((t) => t.label),
+    [newLogTab.label, pinnedDiffTab.label, dirtyCommitDiffTab.label, builtinGitDiffTab.label, normalFileTab.label],
+  );
+});
+
+test('GitLogPanel automatically closes previous git-jetlog diff tab when opening a new file diff', async () => {
+  const hash = 'a'.repeat(40);
+  const parent = 'b'.repeat(40);
+  const uriOf = (filePath, sha) => `git-jetlog:/${filePath}?sha=${sha}`;
+
+  const docContents = new Map([
+    [uriOf('index.ts', parent), 'a\nb\n'],
+    [uriOf('index.ts', hash), 'a\nb_mod\n'],
+    [uriOf('store.ts', parent), 'x\ny\n'],
+    [uriOf('store.ts', hash), 'x\ny_mod\n'],
+  ]);
+
+  const h = createVscodeHarness(docContents);
+  // 模拟禁用 VS Code 预览模式（enablePreview: false）下每次 vscode.diff 都新增常驻标签页
+  const openTabs = [];
+  const closedLabels = [];
+  const origExec = h.vscode.commands.executeCommand;
+  h.vscode.commands.executeCommand = async (command, ...args) => {
+    await origExec(command, ...args);
+    if (command === 'vscode.diff') {
+      const [leftUri, rightUri, title] = args;
+      const existing = openTabs.find(
+        (t) =>
+          t.input.original.toString() === leftUri.toString() &&
+          t.input.modified.toString() === rightUri.toString(),
+      );
+      const tab = existing ?? {
+        label: title,
+        isPinned: false,
+        isDirty: false,
+        isPreview: false,
+        input: { original: leftUri, modified: rightUri },
+      };
+      if (!existing) openTabs.push(tab);
+      h.state.activeDiffTab = tab;
+      h.state.allGroups = [{ tabs: openTabs, activeTab: tab }];
+    }
+  };
+  h.vscode.window.tabGroups.close = async (tabs, preserveFocus) => {
+    assert.equal(preserveFocus, true);
+    for (const tab of tabs) {
+      closedLabels.push(tab.label);
+      const idx = openTabs.indexOf(tab);
+      if (idx >= 0) openTabs.splice(idx, 1);
+    }
+    return true;
+  };
+
+  const { DiffNavigator } = loadSource('src/provider/diffNavigator.ts', h.vscode);
+  const { GitLogPanel } = loadSource('src/panel/gitLogPanel.ts', h.vscode);
+
+  const navigator = new DiffNavigator();
+  GitLogPanel.bindNavigator(navigator);
+
+  const logRow = [
+    hash, hash.slice(0, 7), parent, 'Author', 'a@test', '2026-12-07T10:00:00+08:00', '', 'test commit',
+  ].join('\x1f') + '\x1e';
+  const git = {
+    root: '/repo',
+    async run(args) {
+      if (args[0] === 'for-each-ref') return `refs/heads/main\x1f${hash}\x1f\x1f\x1f*\x1e`;
+      if (args[0] === 'log') return logRow;
+      if (args[0] === 'diff-tree') return 'M\0index.ts\0M\0store.ts\0';
+      throw new Error(`Unexpected git command: ${args.join(' ')}`);
+    },
+  };
+
+  await GitLogPanel.show(git, git.root, '/ext', { appendLine() {} });
+  await GitLogPanel.current.handleMessage({ type: 'ready' });
+  await GitLogPanel.current.handleMessage({ type: 'selectCommit', hash, parents: [parent] });
+
+  // 打开 index.ts
+  await GitLogPanel.current.handleMessage({ type: 'openDiff', hash, parent, file: 'index.ts' });
+  assert.equal(openTabs.length, 1);
+  assert.match(openTabs[0].label, /^index\.ts /);
+
+  // 打开 store.ts：旧的 index.ts 标签页应自动关闭，仅保留 store.ts
+  await GitLogPanel.current.handleMessage({ type: 'openDiff', hash, parent, file: 'store.ts' });
+  assert.equal(openTabs.length, 1);
+  assert.match(openTabs[0].label, /^store\.ts /);
+  assert.equal(closedLabels.length, 1);
+  assert.match(closedLabels[0], /^index\.ts /);
+
+  // 重复打开当前已打开的 store.ts：不会误关自己
+  await GitLogPanel.current.handleMessage({ type: 'openDiff', hash, parent, file: 'store.ts' });
+  assert.equal(openTabs.length, 1);
+  assert.match(openTabs[0].label, /^store\.ts /);
+  assert.equal(closedLabels.length, 1);
+
+  navigator.dispose();
+  GitLogPanel.disposeAll();
+});

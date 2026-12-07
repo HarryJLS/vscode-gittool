@@ -262,6 +262,8 @@ test('GitCommitViewProvider + DiffNavigator jumps across hunks and switches file
   let activeTabInput = undefined;
   let activeEditor = undefined;
   let visibleEditors = [];
+  const openTabs = [];
+  const closedTabs = [];
 
   class Position { constructor(line, character) { this.line = line; this.character = character; } }
   class Range { constructor(a, b, c, d) { this.start = typeof a === 'number' ? new Position(a, b) : a; this.end = typeof a === 'number' ? new Position(c, d) : b; } }
@@ -313,6 +315,18 @@ test('GitCommitViewProvider + DiffNavigator jumps across hunks and switches file
         get activeTabGroup() {
           return activeTabInput ? { activeTab: { input: activeTabInput } } : undefined;
         },
+        get all() {
+          return [{ tabs: openTabs, activeTab: openTabs.at(-1) }];
+        },
+        close: async (tabs, preserveFocus) => {
+          assert.equal(preserveFocus, true);
+          for (const tab of tabs) {
+            closedTabs.push(tab.label);
+            const idx = openTabs.indexOf(tab);
+            if (idx >= 0) openTabs.splice(idx, 1);
+          }
+          return true;
+        },
         onDidChangeTabs: () => ({ dispose() {} }),
         onDidChangeTabGroups: () => ({ dispose() {} }),
       },
@@ -324,8 +338,21 @@ test('GitCommitViewProvider + DiffNavigator jumps across hunks and switches file
         if (cmd === 'setContext') {
           contexts.push([args[0], args[1]]);
         } else if (cmd === 'vscode.diff') {
-          const [leftUri, rightUri] = args;
+          const [leftUri, rightUri, title] = args;
           activeTabInput = { original: leftUri, modified: rightUri };
+          const existing = openTabs.find(
+            (tab) =>
+              tab.input.original.toString() === leftUri.toString() &&
+              tab.input.modified.toString() === rightUri.toString(),
+          );
+          if (!existing) {
+            openTabs.push({
+              label: title,
+              isPinned: false,
+              isDirty: false,
+              input: { original: leftUri, modified: rightUri },
+            });
+          }
           const [leftDoc, rightDoc] = await Promise.all([openDoc(leftUri), openDoc(rightUri)]);
           const leftEd = { document: leftDoc, selection: new Selection(new Position(0, 0), new Position(0, 0)), revealRange() {} };
           const rightEd = { document: rightDoc, selection: new Selection(new Position(0, 0), new Position(0, 0)), revealRange() {} };
@@ -370,14 +397,22 @@ test('GitCommitViewProvider + DiffNavigator jumps across hunks and switches file
   assert.equal(activeEditor.document.uri.fsPath, path.join(root, 'a.txt'));
   assert.equal(activeEditor.selection.active.line, 5);
 
-  // 已在 a.txt 最后一处修改，再点下一个修改 → 自动跳到 b.txt 的第 1 处修改（行 0）
+  // 已在 a.txt 最后一处修改，再点下一个修改 → 自动跳到 b.txt 的第 1 处修改（行 0），同时自动关闭旧的 a.txt Diff 标签页
   await navigator.navigate(1);
   assert.equal(activeEditor.document.uri.fsPath, path.join(root, 'b.txt'));
   assert.equal(activeEditor.selection.active.line, 0);
   assert.ok(mockView.posted.some((m) => m.type === 'selectFile' && m.file === 'b.txt'));
+  assert.equal(openTabs.length, 1);
+  assert.match(openTabs[0].label, /^b\.txt /);
+  assert.equal(closedTabs.length, 1);
+  assert.match(closedTabs[0], /^a\.txt /);
 
-  // 已在 b.txt 第 1 处修改，点上一个修改 → 自动跳回 a.txt 的最后一处修改（行 5）
+  // 已在 b.txt 第 1 处修改，点上一个修改 → 自动跳回 a.txt 的最后一处修改（行 5），同时关闭 b.txt Diff 标签页
   await navigator.navigate(-1);
   assert.equal(activeEditor.document.uri.fsPath, path.join(root, 'a.txt'));
   assert.equal(activeEditor.selection.active.line, 5);
+  assert.equal(openTabs.length, 1);
+  assert.match(openTabs[0].label, /^a\.txt /);
+  assert.equal(closedTabs.length, 2);
+  assert.match(closedTabs[1], /^b\.txt /);
 });

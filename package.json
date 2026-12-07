@@ -2,7 +2,7 @@
   "name": "git-jetlog",
   "displayName": "Git JetLog",
   "description": "复刻 JetBrains Git Log 的提交图谱查看器，低内存、低 CPU 占用",
-  "version": "0.4.7",
+  "version": "0.4.8",
   "publisher": "jianglusong",
   "author": {
     "name": "jianglusong"
@@ -210,6 +210,11 @@
           ],
           "default": "diff",
           "description": "在 Commit 工具窗口中双击文件时的默认动作：打开差异对比（diff）或跳转到源文件（source）。"
+        },
+        "gitJetLog.reuseDiffTab": {
+          "type": "boolean",
+          "default": true,
+          "description": "打开新的变更对比（Diff）页面时，自动关闭之前由本插件打开的其他变更对比标签页（已固定或含未保存修改的标签页除外）。"
         }
       }
     }
